@@ -1,11 +1,19 @@
-import { useState, useRef, useEffect, useCallback, Fragment } from "react";
+import AutonomyPanel, { projectMemory } from "./AutonomyPanel";
+import type { Autonomy } from "../hooks/useTauri";
+import { createChatEvents, historyOffset, historyPage } from "./sessionRuntime";
+import { contributions, teamPrompt } from "./workspacePacks";
+import { queue } from "./queueStore";
+import { inFlight, pendingJob, waitReason, type Payload } from "./taskQueue";
+import type { ThreadProps, TaskState } from "./TaskWorkspace";
+import ReviewPanel, { type FileChange } from "./ReviewPanel";
+import { ListChecks, GitBranch, GitFork, Pencil, RefreshCw, ArrowUp, Paperclip, FileDiff, Bug, FlaskConical, BookOpen, FolderOpen, SquarePen, ChevronDown } from "lucide-react";
+import { createContext, useContext, useState, useRef, useEffect, useCallback, Fragment } from "react";
 import ReactMarkdown from "react-markdown";
 import SyntaxHighlighterWrapper from "./SyntaxHighlighterWrapper";
 import type { Components } from "react-markdown";
 import MentionMenu, { type MentionItem } from "./MentionMenu";
 import {
   sendChatMessage,
-  newSession as createNewSession,
   writeFile,
   readFile,
   answerAgentQuestion,
@@ -16,7 +24,6 @@ import {
   getAgents,
   getSessions,
   getSessionMessages,
-  deleteSession as deleteSessionApi,
   forkSession,
   listenToEvent,
   getFileTree,
@@ -24,19 +31,49 @@ import {
   listSkills,
   executeSkill,
   getLspSymbols,
+  getSettings,
+  modelContextWindow,
+  listBuiltinCommands,
+  formatBuiltinHelp,
+  getModelPrice,
+  getContextWindow,
+  renameSessionTitle,
+  exportSessionTranscript,
+  compactSessionNow,
+  setSessionModel,
+  setSessionEffort as saveEffort,
+  getSessionOverrides,
+  appendQuickMemory,
+  clearSessionMessages,
   type UnlistenFn,
   type LSPSymbol,
   type AgentDefinition,
-  type SessionInfo,
   type FlatFileItem,
-  type SessionMessage,
   type SkillDefinition,
+  type BuiltinCommand,
+  type ModelPrice,
 } from "../hooks/useTauri";
+import {
+  emptyUsage,
+  addModelCall,
+  CommandOutputView,
+  type UsageTotals,
+  type CommandOutput,
+} from "./CommandOutputCard";
 import { ChevronRight, Brain, ClipboardList, HelpCircle, X, AlertTriangle, Check, CheckCircle2, Clock, XCircle, Circle, FileText, Copy, Play, Pause, Sparkles } from "lucide-react";
 
 // ── Image attachment helpers ────────────────────────────────────────
 
 const MAX_IMAGE_SIZE = 10 * 1024 * 1024; // 10MB
+
+/// Group labels for the built-in command menu; mirrors agent::slash::CommandGroup::title.
+const COMMAND_GROUP_LABEL: Record<BuiltinCommand["group"], string> = {
+  help: "帮助",
+  context: "上下文",
+  metrics: "度量",
+  session: "会话",
+  model: "模型",
+};
 
 // ── Symbol mention helpers ────────────────────────────────────────────
 
@@ -84,8 +121,10 @@ function readFileAsBase64(file: File): Promise<string> {
 }
 
 interface Message {
-  role: "user" | "assistant" | "tool" | "thinking";
+  role: "user" | "assistant" | "tool" | "thinking" | "system";
   content: string;
+  /// Set on `system` messages produced by a built-in slash command.
+  command?: CommandOutput;
   toolCalls?: Array<{
     id: string;
     tool_name: string;
@@ -98,6 +137,17 @@ interface Message {
   timestamp?: number;
   isRetry?: boolean;
   retryAttempt?: number;
+}
+
+/// One row of the merged `/` menu: a built-in command or a user skill.
+interface SlashMenuItem {
+  key: string;
+  trigger: string;
+  label: string;
+  hint: string;
+  tag: string;
+  skill?: SkillDefinition;
+  command?: BuiltinCommand;
 }
 
 interface ToolCallPayload {
@@ -140,6 +190,17 @@ interface ToolCallPayload {
     trimmed_count: number;
     total_before: number;
     total_after: number;
+  };
+  ModelCall?: {
+    session_id: string;
+    agent_id?: string | null;
+    iteration: number;
+    duration_ms: number;
+    prompt_tokens: number;
+    completion_tokens: number;
+    cached_tokens: number;
+    prompt_chars: number;
+    prompt_sections: Array<{ title: string; chars: number }>;
   };
   ConfirmRequest?: {
     session_id: string;
@@ -201,18 +262,6 @@ interface LogEntry {
   level: string;
   message: string;
   timestamp: number;
-}
-
-interface FileChange {
-  file_path: string;
-  hunks: DiffHunk[];
-}
-
-interface DiffHunk {
-  type: "added" | "removed" | "unchanged";
-  content: string;
-  old_start: number;
-  new_start: number;
 }
 
 // ── Thinking Bubble (collapsible) ─────────────────────────────────────────
@@ -668,233 +717,6 @@ function PlanCard({
   );
 }
 
-function DiffCard({ changes }: { changes: FileChange[] }) {
-  const [fileStates, setFileStates] = useState<Record<string, "pending" | "accepted" | "rejected">>({});
-  const [expandedFiles, setExpandedFiles] = useState<Set<string>>(new Set(changes.map(c => c.file_path)));
-  const [batchState, setBatchState] = useState<"pending" | "accepted" | "rejected">("pending");
-
-  useEffect(() => {
-    // Reset states when changes update
-    const initial: Record<string, "pending" | "accepted" | "rejected"> = {};
-    changes.forEach((fc) => {
-      initial[fc.file_path] = "pending";
-    });
-    setFileStates(initial);
-    setExpandedFiles(new Set(changes.map(c => c.file_path)));
-    setBatchState("pending");
-  }, [changes]);
-
-  async function handleAccept(filePath: string) {
-    try {
-      const { invoke } = await import("@tauri-apps/api/core");
-      await invoke("accept_change", { filePath });
-      setFileStates((prev) => ({ ...prev, [filePath]: "accepted" }));
-    } catch (e) {
-      console.error("Failed to accept:", e);
-    }
-  }
-
-  async function handleReject(filePath: string) {
-    try {
-      const { invoke } = await import("@tauri-apps/api/core");
-      await invoke("reject_change", { filePath });
-      setFileStates((prev) => ({ ...prev, [filePath]: "rejected" }));
-    } catch (e) {
-      console.error("Failed to reject:", e);
-    }
-  }
-
-  async function handleAcceptAll() {
-    try {
-      const { invoke } = await import("@tauri-apps/api/core");
-      const count = await invoke<number>("accept_all_changes");
-      const allAccepted: Record<string, "accepted"> = {};
-      changes.forEach(c => { allAccepted[c.file_path] = "accepted"; });
-      setFileStates(allAccepted);
-      setBatchState("accepted");
-      console.log(`Accepted ${count} files`);
-    } catch (e) {
-      console.error("Failed to accept all:", e);
-    }
-  }
-
-  async function handleRejectAll() {
-    try {
-      const { invoke } = await import("@tauri-apps/api/core");
-      const count = await invoke<number>("reject_all_changes");
-      const allRejected: Record<string, "rejected"> = {};
-      changes.forEach(c => { allRejected[c.file_path] = "rejected"; });
-      setFileStates(allRejected);
-      setBatchState("rejected");
-      console.log(`Rejected ${count} files`);
-    } catch (e) {
-      console.error("Failed to reject all:", e);
-    }
-  }
-
-  function toggleFile(filePath: string) {
-    setExpandedFiles(prev => {
-      const next = new Set(prev);
-      if (next.has(filePath)) next.delete(filePath);
-      else next.add(filePath);
-      return next;
-    });
-  }
-
-  // Compute per-file stats
-  function computeStats(hunks: DiffHunk[]) {
-    let added = 0, removed = 0;
-    hunks.forEach(h => {
-      if (h.type === "added") added++;
-      else if (h.type === "removed") removed++;
-    });
-    return { added, removed };
-  }
-
-  // Filter hunks to show only changes with context (hide long unchanged sections)
-  function filterHunks(hunks: DiffHunk[], contextLines = 3): DiffHunk[] {
-    const result: DiffHunk[] = [];
-    let unchangedBuffer: DiffHunk[] = [];
-    let lastChangeIdx = -1;
-
-    hunks.forEach((hunk, idx) => {
-      if (hunk.type === "unchanged") {
-        unchangedBuffer.push(hunk);
-      } else {
-        // Flush context before this change
-        if (unchangedBuffer.length > 0) {
-          if (lastChangeIdx >= 0) {
-            // Show trailing context from previous change
-            const trailing = unchangedBuffer.slice(0, Math.min(contextLines, unchangedBuffer.length));
-            result.push(...trailing);
-          }
-          // Show separator if there are hidden unchanged lines
-          if (unchangedBuffer.length > contextLines * 2 && lastChangeIdx >= 0) {
-            result.push({
-              type: "unchanged",
-              content: `... ${unchangedBuffer.length - contextLines * 2} lines hidden ...`,
-              old_start: 0,
-              new_start: 0,
-            } as DiffHunk);
-          }
-          // Show leading context for this change
-          if (lastChangeIdx >= 0) {
-            const leading = unchangedBuffer.slice(Math.max(0, unchangedBuffer.length - contextLines));
-            result.push(...leading);
-          } else {
-            // First change: show leading context
-            const leading = unchangedBuffer.slice(Math.max(0, unchangedBuffer.length - contextLines));
-            result.push(...leading);
-          }
-          unchangedBuffer = [];
-        }
-        result.push(hunk);
-        lastChangeIdx = idx;
-      }
-    });
-
-    // Flush trailing unchanged lines at the end
-    if (unchangedBuffer.length > 0 && lastChangeIdx >= 0) {
-      const trailing = unchangedBuffer.slice(0, Math.min(contextLines, unchangedBuffer.length));
-      result.push(...trailing);
-      if (unchangedBuffer.length > contextLines) {
-        result.push({
-          type: "unchanged",
-          content: `... ${unchangedBuffer.length - contextLines} lines hidden ...`,
-          old_start: 0,
-          new_start: 0,
-        } as DiffHunk);
-      }
-    }
-
-    return result;
-  }
-
-  const pendingCount = Object.values(fileStates).filter(s => s === "pending").length;
-  const hasAnyChanges = changes.length > 0;
-
-  return (
-    <div className="diff-card">
-      <div className="diff-card-header">
-        <div className="diff-card-header-left">
-          <span className="diff-card-title">📝 File Changes</span>
-          <span className="diff-card-count">{changes.length} file{changes.length !== 1 ? "s" : ""} modified</span>
-        </div>
-        {hasAnyChanges && pendingCount > 0 && (
-          <div className="diff-batch-actions">
-            <button className="diff-batch-btn diff-batch-accept" onClick={handleAcceptAll} title="Accept all changes">
-              ✓ Accept All
-            </button>
-            <button className="diff-batch-btn diff-batch-reject" onClick={handleRejectAll} title="Reject all changes">
-              ✕ Reject All
-            </button>
-          </div>
-        )}
-        {batchState !== "pending" && (
-          <span className={`diff-batch-state ${batchState}`}>
-            {batchState === "accepted" ? "✓ All accepted" : "✕ All rejected"}
-          </span>
-        )}
-      </div>
-      <div className="diff-file-list">
-        {changes.map((fc, idx) => {
-          const state = fileStates[fc.file_path] || "pending";
-          const stats = computeStats(fc.hunks);
-          const isExpanded = expandedFiles.has(fc.file_path);
-          const fileName = fc.file_path.split(/[\\/]/).pop() || fc.file_path;
-          const displayHunks = filterHunks(fc.hunks);
-
-          return (
-            <div key={idx} className={`diff-file ${state !== "pending" ? `diff-file-${state}` : ""}`}>
-              <div className="diff-file-header" onClick={() => toggleFile(fc.file_path)}>
-                <span className="diff-file-toggle">{isExpanded ? "▼" : "▶"}</span>
-                <span className="diff-file-path" title={fc.file_path}>{fileName}</span>
-                <span className="diff-file-stats">
-                  {stats.added > 0 && <span className="diff-stat-added">+{stats.added}</span>}
-                  {stats.removed > 0 && <span className="diff-stat-removed">-{stats.removed}</span>}
-                </span>
-                <div className="diff-file-actions" onClick={(e) => e.stopPropagation()}>
-                  {state === "pending" && (
-                    <>
-                      <button className="diff-btn-accept" onClick={() => handleAccept(fc.file_path)} title="Keep changes">✓</button>
-                      <button className="diff-btn-reject" onClick={() => handleReject(fc.file_path)} title="Restore original">✕</button>
-                    </>
-                  )}
-                  {state === "accepted" && <span className="diff-state-label accepted">✓ Accepted</span>}
-                  {state === "rejected" && <span className="diff-state-label rejected">✕ Rejected</span>}
-                </div>
-              </div>
-              {isExpanded && state !== "rejected" && (
-                <div className="diff-hunks">
-                  {displayHunks.map((hunk, hi) => (
-                    <div
-                      key={hi}
-                      className={`diff-line diff-line-${hunk.type}`}
-                    >
-                      <span className="diff-line-prefix">
-                        {hunk.type === "added" ? "+" : hunk.type === "removed" ? "-" : hunk.content.startsWith("...") ? "" : " "}
-                      </span>
-                      <span className="diff-line-num">
-                        {hunk.old_start > 0 ? hunk.old_start : ""}
-                        {hunk.old_start > 0 && hunk.new_start > 0 ? "→" : ""}
-                        {hunk.new_start > 0 ? hunk.new_start : ""}
-                      </span>
-                      <code>{hunk.content}</code>
-                    </div>
-                  ))}
-                </div>
-              )}
-              {isExpanded && state === "rejected" && (
-                <div className="diff-rejected-msg">Changes have been reverted</div>
-              )}
-            </div>
-          );
-        })}
-      </div>
-    </div>
-  );
-}
-
 function AgentProgressBar({ progress }: { progress: AgentProgress | null }) {
   if (!progress) return null;
   const pct = progress.totalIterations > 0
@@ -920,11 +742,25 @@ function AgentProgressBar({ progress }: { progress: AgentProgress | null }) {
   );
 }
 
+function ExecutionReport({ logs }: { logs: LogEntry[] }) {
+  const entries = logs.filter(entry =>
+    /^(上下文|上下文压缩|协作|规划|验收|待验证|正在验证|自动修复|错误定位) · | · exit -?\d+$/.test(entry.message));
+  if (!entries.length) return null;
+  const last = entries[entries.length - 1].message;
+  return <details className="execution-report">
+    <summary>自主任务 · {last.split("\n")[0].slice(0, 90)}</summary>
+    {entries.map((entry, i) => <div key={i} className={entry.level}>
+      <time>{new Date(entry.timestamp).toLocaleTimeString()}</time>
+      <span>{entry.message}</span>
+    </div>)}
+  </details>;
+}
+
 function LogPanel({ logs, open, onToggle }: { logs: LogEntry[]; open: boolean; onToggle: () => void }) {
   return (
     <div className={`agent-log-panel ${open ? "open" : ""}`}>
       <div className="agent-log-header" onClick={onToggle}>
-        <span>{open ? "▼" : "▶"} Agent Log ({logs.length})</span>
+        <span>{open ? "▼" : "▶"} Agent Log ({logs.length === 500 ? "最近 500 条" : logs.length})</span>
       </div>
       {open && (
         <div className="agent-log-body">
@@ -1007,11 +843,21 @@ function ToolCard({ toolName, arguments: args, result, isRunning, durationMs, is
 
 // ── Edit Code Block with Diff Preview ──────────────────────────────────────
 
-function EditCodeBlock({ fileLang, filePath, codeString }: { fileLang: string; filePath: string; codeString: string }) {
+const EditRoot = createContext("");
+function normalizeEditPath(value: string) {
+  return value.replace(/\\/g, "/").replace(/^\/\/\?\/UNC\//i, "//").replace(/^\/\/\?\//, "");
+}
+function EditCodeBlock({ fileLang, filePath: proposed, codeString }: { fileLang: string; filePath: string; codeString: string }) {
+  const root = normalizeEditPath(useContext(EditRoot)).replace(/\/$/, "");
+  const name = normalizeEditPath(proposed);
+  const absolute = /^(?:[A-Za-z]:|\/)/.test(name);
+  const filePath = root && !absolute ? root + "/" + name : name;
+  const outside = !!root && (name.split("/").includes("..") || !filePath.startsWith(root + "/"));
   const [diffState, setDiffState] = useState<"idle" | "loading" | "reviewing" | "applied" | "error">("idle");
   const [originalContent, setOriginalContent] = useState("");
 
   const handleApplyClick = async () => {
+    if (outside) { setDiffState("error"); return; }
     try {
       setDiffState("loading");
       const current = await readFile(filePath);
@@ -1034,6 +880,7 @@ function EditCodeBlock({ fileLang, filePath, codeString }: { fileLang: string; f
   };
 
   const handleAccept = async () => {
+    if (outside) { setDiffState("error"); return; }
     try {
       const success = await writeFile(filePath, codeString);
       if (!success) throw new Error("Write file failed");
@@ -1182,14 +1029,38 @@ const markdownComponents: Components = {
   },
 };
 
-export default function ChatPanel({ projectPath }: { projectPath?: string | null }) {
+const chatEvents = createChatEvents<ToolCallPayload>(fn => listenToEvent("chat-event", fn));
+
+export default function ChatPanel(studio: ThreadProps) {
+  const { projectPath, sessionId } = studio;
+  const activeId = useRef("");
+  const refreshFile = useRef(studio.onRefresh);
+  refreshFile.current = studio.onRefresh;
+  const [loading, setLoading] = useState(true);
+  const [modelMenu, setModelMenu] = useState(false);
+  const [levels, setLevels] = useState<string[]>([]);
+  const [outcome, setOutcome] = useState<TaskState["status"]>("idle");
+  const [stopping, setStopping] = useState(false);
   const [messages, setMessages] = useState<Message[]>([]);
   const [input, setInput] = useState("");
-  const [sessionId, setSessionId] = useState<string>("");
+  useEffect(() => {
+    function insertPreview(event: Event) {
+      const detail = (event as CustomEvent<{session:string;draft:string}>).detail;
+      if (detail?.session !== sessionId || !detail.draft) return;
+      setInput(old => old ? old + "\n\n" + detail.draft : detail.draft);
+    }
+    window.addEventListener("neocoder-preview-draft", insertPreview);
+    return () => window.removeEventListener("neocoder-preview-draft", insertPreview);
+  }, [sessionId]);
   const [mode, setMode] = useState<"ask" | "edit" | "agent">("ask");
   const [agentId, setAgentId] = useState<string>("orchestrator");
   const [agents, setAgents] = useState<AgentDefinition[]>([]);
-  const [streaming, setStreaming] = useState(false);
+  const {job}=studio;
+  const streaming=!!job && inFlight(job);
+  const queued=!!job && pendingJob(job);
+  const [listening,setListening]=useState(false);
+  const restored=useRef(job?.id);
+
   const [todoList, setTodoList] = useState<TodoItem[]>([]);
   const [fileChanges, setFileChanges] = useState<FileChange[]>([]);
   const [questionDialog, setQuestionDialog] = useState<AskQuestionPayload["AskUserQuestion"] | null>(null);
@@ -1201,16 +1072,33 @@ export default function ChatPanel({ projectPath }: { projectPath?: string | null
   const [trimNotice, setTrimNotice] = useState<string | null>(null);
   const [confirmDialog, setConfirmDialog] = useState<ToolCallPayload["ConfirmRequest"] | null>(null);
   const [planDialog, setPlanDialog] = useState<PlanCardPayload | null>(null);
-  const [sessions, setSessions] = useState<SessionInfo[]>([]);
-  const [showSessionList, setShowSessionList] = useState(false);
+  activeId.current = sessionId;
+  const storedTitle = studio.storedTitle;
+  const title = (storedTitle === "Session" ? "" : storedTitle) || ((job?.repair || job?.context) && job.title) || messages.find(m => m.role === "user")?.content.slice(0, 50) || "";
+  const needsInput = !!(questionDialog || planDialog || confirmDialog);
+  const status = queued ? job!.phase : streaming ? (needsInput ? "waiting" : paused ? "paused" : "running") : outcome;
+  useEffect(() => {
+    if (!streaming || queued) {
+      setStopping(false);
+      setPaused(false);
+      setConfirmDialog(null);
+      setQuestionDialog(null);
+      setPlanDialog(null);
+    }
+  }, [streaming,queued]);
+
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [autonomy, setAutonomy] = useState<Autonomy>();
+  const [configureRun, setConfigureRun] = useState(false);
+  const memoryRoot = studio.owner || projectPath || "";
   const [planMode, setPlanMode] = useState(false);
   const [budgetExhausted, setBudgetExhausted] = useState<{ summary: string; maxIterations: number } | null>(null);
 
   const getEffectiveProjectPath = useCallback(() => {
-    const editor = (window as any).__neocoder_editor;
-    return editor?.getProjectPath?.() || projectPath || "";
+    return projectPath || "";
   }, [projectPath]);
+
+  useEffect(()=>{ if(job?.phase==="cancelled")setBudgetExhausted(null); },[job?.phase]);
 
   // ── Mention menu state ──
   const [mentionItems, setMentionItems] = useState<MentionItem[]>([]);
@@ -1231,45 +1119,155 @@ export default function ChatPanel({ projectPath }: { projectPath?: string | null
   const mentionDebounceRef = useRef<number>(0);
   const messagesEndRef = useRef<HTMLDivElement>(null);
 
-  // ── Skill state ──
+  // ── Slash menu state (built-in commands + user skills share one menu) ──
   const [skills, setSkills] = useState<SkillDefinition[]>([]);
-  const [skillMenuVisible, setSkillMenuVisible] = useState(false);
-  const [skillMenuIndex, setSkillMenuIndex] = useState(0);
-  const [skillMenuItems, setSkillMenuItems] = useState<SkillDefinition[]>([]);
-  const [skillTriggerStart, setSkillTriggerStart] = useState(-1);
+  const [builtinCommands, setBuiltinCommands] = useState<BuiltinCommand[]>([]);
+  const [slashMenuVisible, setSlashMenuVisible] = useState(false);
+  const [slashMenuIndex, setSlashMenuIndex] = useState(0);
+  const [slashMenuItems, setSlashMenuItems] = useState<SlashMenuItem[]>([]);
+  const [slashTriggerStart, setSlashTriggerStart] = useState(-1);
 
-  // Create session on mount & load session history
+  // ── Composer badge: effective model (session override wins) + effort ──
+  const [chatModel, setChatModel] = useState("");
+  const [sessionModelOverride, setSessionModelOverride] = useState("");
+  const [sessionEffort, setSessionEffort] = useState("");
+  const [contextWindow, setContextWindow] = useState(0);
+  const [modelPrice, setModelPrice] = useState<ModelPrice | null>(null);
+  const [usage, setUsage] = useState<UsageTotals>(emptyUsage);
+  const [historyStart, setHistoryStart] = useState(0);
+  const savedHistory = useRef(new WeakSet<Message[]>());
+  // Only discard an unchanged snapshot that can be read back from disk.
+  const releasable = savedHistory.current.has(messages) && !job && !loading && !streaming &&
+    !input && !attachedFiles.length && !attachedImages.length && editingIndex === null &&
+    !autonomy && !planMode && mode === "ask" && agentId === "orchestrator" && !usage.calls && !agentLogs.length && !fileChanges.length &&
+    !needsInput && !errorMessage && !budgetExhausted;
   useEffect(() => {
-    createNewSession().then((id) => {
-      if (id) setSessionId(id);
+    studio.onState(sessionId, { title, status, releasable, changes: fileChanges.length });
+  }, [sessionId, title, status, releasable, fileChanges.length, studio.onState]);
+  const effectiveModel = sessionModelOverride || chatModel;
+  const schedule = useCallback((continuation:boolean, ...args:Payload) => {
+    if (args[2] === "agent" && autonomy && !continuation) {
+      if (!memoryRoot || !args[8]) throw Error("请先打开项目");
+      args[9] = { ...autonomy, memory: localStorage.getItem(projectMemory(memoryRoot)) || "" };
+    }
+    setConfigureRun(false);
+    queue.enqueue(args, studio.owner, sessionModelOverride, sessionEffort, studio.options, continuation);
+    studio.onScheduled(sessionId);
+  }, [autonomy, memoryRoot, studio.owner, studio.options, studio.onScheduled, sessionId, sessionModelOverride, sessionEffort]);
+
+  useEffect(()=>{
+    if(loading || !listening)return;
+    return queue.bind(sessionId,{root:projectPath || "",run:async task=>{
+      const args=task.args!;
+      if (args[9]) setAgentLogs([]);
+      setErrorMessage(null);
+      setBudgetExhausted(null);
+      setStopping(false);
+      if(restored.current===task.id || task.attempts>1) {
+        setMode(task.mode as typeof mode);
+        if(args[3])setAgentId(args[3]);
+        setPlanMode(!!args[5]);
+        setAutonomy(args[9]);
+        setMessages(prev=>{
+          const last=prev[prev.length-1];
+          if(last?.role==="user" && last.content===args[1])return prev;
+          return [...prev,{role:"user",content:args[1]}];
+        });
+      }
+      restored.current=undefined;
+      try {
+        if(task.model!==sessionModelOverride) setSessionModelOverride(await setSessionModel(sessionId,task.model || undefined));
+        if(task.effort!==sessionEffort) setSessionEffort(await saveEffort(sessionId,task.effort || undefined));
+        const request:typeof args=[...args];
+        request[1]=teamPrompt(task.project,args[1]);
+        if(await sendChatMessage(...request)===null)throw Error("请检查桌面应用及模型连接");
+      } catch(e) {
+        setOutcome("failed");setErrorMessage(String(e));throw e;
+      }
+    }});
+  },[sessionId,projectPath,loading,listening,sessionModelOverride,sessionEffort]);
+
+  useEffect(()=>{
+    if(!job?.args || loading || restored.current!==job.id)return;
+    setMode(job.mode as typeof mode);
+    if(job.args?.[3])setAgentId(job.args[3]);
+    setAutonomy(job.args[9]);
+    if(job.phase==="budget")setBudgetExhausted({summary:"上次任务达到执行预算",maxIterations:0});
+    if(job.phase==="running" && listening) {
+      // A live worker may finish while the WebView is restoring its event listener.
+      import("@tauri-apps/api/core").then(({invoke})=>invoke<string[]>("active_task_sessions")).then(ids=>{
+        if(ids && !ids.includes(sessionId) && queue.snapshot().jobs.find(j=>j.session===sessionId)?.id===job.id)
+          queue.finish(sessionId,"interrupted","未收到完成事件，请检查会话记录");
+      }).catch(()=>{});
+    }
+  },[loading,listening,job?.id]);
+
+  useEffect(() => {
+    let alive = true;
+    getSettings().then((s) => {
+      if (alive && s) setChatModel(s.chat_model);
     });
-    // Load available agents
-    getAgents().then((list) => {
-      if (list.length > 0) setAgents(list);
+    return () => {
+      alive = false;
+    };
+  }, [modelMenu]);
+
+  // Window size and pricing come from Rust so `/context` and the agent's
+  // compaction threshold can never disagree about the ceiling.
+  useEffect(() => {
+    if (!effectiveModel) return;
+    let alive = true;
+    getContextWindow(effectiveModel).then((w) => {
+      if (alive) setContextWindow(w);
     });
-    // Load session history
-    getSessions().then((list) => {
-      if (list.length > 0) setSessions(list);
+    getModelPrice(effectiveModel).then((p) => {
+      if (alive) setModelPrice(p);
     });
-    // Load project file tree for mention menu
-    getFileTree(".").then((tree) => {
-      if (tree.length > 0) setProjectFiles(flattenFileTree(tree));
-    }).catch(() => { /* ignore */ });
-    // Load available skills
-    listSkills().then(setSkills).catch(() => { /* ignore */ });
+    return () => {
+      alive = false;
+    };
+  }, [effectiveModel]);
+
+  // Usage is per session: switching transcripts starts a fresh accumulator.
+  useEffect(() => {
+    setUsage(emptyUsage());
+  }, [sessionId]);
+
+  useEffect(() => {
+    getAgents().then(setAgents);
+    listBuiltinCommands().then(setBuiltinCommands).catch(() => {});
   }, []);
 
-  // Auto-scroll
   useEffect(() => {
-    messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [messages]);
+    let current = true;
+    setProjectFiles([]);
+    if (!studio.selected) return;
+    if (projectPath) getFileTree(projectPath).then(tree => {
+      if (current) setProjectFiles(flattenFileTree(tree));
+    }).catch(() => {});
+    listSkills().then(list => { if (current) setSkills(list); }).catch(() => {});
+    return () => { current = false; };
+  }, [projectPath, studio.selected]);
+
+  useEffect(() => () => {
+    if (mentionDebounceRef.current) clearTimeout(mentionDebounceRef.current);
+  }, []);
+
+  useEffect(() => {
+    if (!studio.visible) return;
+    const frame = requestAnimationFrame(() =>
+      messagesEndRef.current?.scrollIntoView({ behavior: streaming ? "auto" : "smooth" }));
+    return () => cancelAnimationFrame(frame);
+  }, [messages, streaming, studio.visible]);
 
   // Listen for streaming events
   useEffect(() => {
     let unlisten: UnlistenFn | null = null;
+    let disposed = false;
 
     async function setup() {
-      unlisten = await listenToEvent<any>("chat-event", (payload: ToolCallPayload) => {
+      unlisten = await chatEvents.subscribe(sessionId, payload => {
+        if (disposed) return;
         // ── ToolRetry 事件 ──
         if (payload?.ToolRetry) {
           setMessages((prev) => {
@@ -1294,7 +1292,15 @@ export default function ChatPanel({ projectPath }: { projectPath?: string | null
 
         // ── AgentLog 事件 ──
         if (payload?.AgentLog) {
-          setAgentLogs((prev) => [...prev, {
+          if (payload.AgentLog.message.startsWith("自动修复 · ")) {
+            setMessages(previous => {
+              const last = previous[previous.length - 1];
+              return last?.role === "assistant"
+                ? [...previous.slice(0,-1), { ...last, content: "验证未通过，正在修复…" }]
+                : previous;
+            });
+          }
+          setAgentLogs((prev) => [...prev.slice(-499), {
             level: payload.AgentLog!.level,
             message: payload.AgentLog!.message,
             timestamp: Date.now(),
@@ -1307,6 +1313,12 @@ export default function ChatPanel({ projectPath }: { projectPath?: string | null
           const ct = payload.ContextTrimmed;
           setTrimNotice(`Context trimmed: ${ct.total_before} → ${ct.total_after} messages (removed ${ct.trimmed_count})`);
           setTimeout(() => setTrimNotice(null), 5000);
+          return;
+        }
+
+        // ── ModelCall 事件：/context /cost /usage 的唯一数据源 ──
+        if (payload?.ModelCall) {
+          setUsage((prev) => addModelCall(prev, payload.ModelCall!));
           return;
         }
 
@@ -1377,6 +1389,9 @@ export default function ChatPanel({ projectPath }: { projectPath?: string | null
         // ── EditDiff 事件 ──
         if (payload?.EditDiff) {
           setFileChanges(payload.EditDiff.changes);
+          for (const change of payload.EditDiff.changes) {
+            refreshFile.current(change.file_path).catch(err => setErrorMessage(String(err)));
+          }
           return;
         }
 
@@ -1441,6 +1456,8 @@ export default function ChatPanel({ projectPath }: { projectPath?: string | null
         // ── Finished 事件 ──
         const finishedPayload = payload?.Finished ?? (payload?.full_text !== undefined ? payload : null);
         if (finishedPayload) {
+          queue.finish(sessionId,"done","",finishedPayload.full_text ?? finishedPayload.Finished?.full_text ?? "");
+          setOutcome("done");
           const fullText = finishedPayload.full_text ?? finishedPayload.Finished?.full_text ?? "";
           setMessages((prev) => {
             const last = prev[prev.length - 1];
@@ -1458,7 +1475,6 @@ export default function ChatPanel({ projectPath }: { projectPath?: string | null
             }
             return prev;
           });
-          setStreaming(false);
           setAgentProgress(null);
           return;
         }
@@ -1466,6 +1482,8 @@ export default function ChatPanel({ projectPath }: { projectPath?: string | null
         // ── BudgetExhausted 事件 ──
         const budgetPayload = payload?.BudgetExhausted;
         if (budgetPayload) {
+          queue.finish(sessionId,"budget","达到执行预算，请继续或取消");
+          setOutcome("idle");
           const summary = budgetPayload.summary || "";
           const maxIter = budgetPayload.max_iterations || 0;
           setMessages((prev) => {
@@ -1483,7 +1501,6 @@ export default function ChatPanel({ projectPath }: { projectPath?: string | null
             }
             return prev;
           });
-          setStreaming(false);
           setAgentProgress(null);
           setBudgetExhausted({ summary, maxIterations: maxIter });
           return;
@@ -1492,31 +1509,38 @@ export default function ChatPanel({ projectPath }: { projectPath?: string | null
         // ── Error 事件 ──
         const errorPayload = payload?.Error;
         if (errorPayload) {
+          if (errorPayload.message === "Agent cancelled by user" &&
+              queue.snapshot().jobs.find(j => j.session === sessionId)?.phase === "cancelled") return;
+          setOutcome("failed");
           const errMsg = errorPayload.message || "Unknown error";
+          queue.finish(sessionId,"failed",errMsg);
           setMessages((prev) => [
             ...prev,
             { role: "assistant" as const, content: `⚠️ **Error**: ${errMsg}` },
           ]);
-          setStreaming(false);
           setAgentProgress(null);
           return;
         }
 
         // ── Cancelled 事件 ──
         if (payload?.Cancelled) {
+          queue.finish(sessionId,"cancelled");
+          setOutcome("cancelled");
           setMessages((prev) => [
             ...prev,
             { role: "assistant" as const, content: "⏹️ Agent cancelled." },
           ]);
-          setStreaming(false);
           setAgentProgress(null);
           return;
         }
       });
+      if (disposed) unlisten?.();
+      else setListening(true);
     }
 
     setup();
     return () => {
+      disposed = true;
       if (unlisten) unlisten();
     };
   }, []);
@@ -1525,6 +1549,8 @@ export default function ChatPanel({ projectPath }: { projectPath?: string | null
   // Listens for files/directories dropped from the OS file explorer,
   // providing real filesystem paths (not browser File objects).
   useEffect(() => {
+    if (!studio.visible) return;
+    let disposed = false;
     let unlistenDrop: (() => void) | null = null;
     let unlistenHover: (() => void) | null = null;
     let unlistenCancel: (() => void) | null = null;
@@ -1537,6 +1563,7 @@ export default function ChatPanel({ projectPath }: { projectPath?: string | null
         unlistenDrop = await listen<{ paths: string[] }>(
           "tauri://file-drop",
           (event) => {
+            if (disposed) return;
             const paths = event.payload?.paths;
             if (!paths || paths.length === 0) return;
 
@@ -1558,13 +1585,14 @@ export default function ChatPanel({ projectPath }: { projectPath?: string | null
 
         // File drop hover: show drag-over visual
         unlistenHover = await listen("tauri://file-drop-hover", () => {
-          setDragOver(true);
+          if (!disposed) setDragOver(true);
         });
 
         // File drop cancelled: remove drag-over visual
         unlistenCancel = await listen("tauri://file-drop-cancelled", () => {
-          setDragOver(false);
+          if (!disposed) setDragOver(false);
         });
+        if (disposed) { unlistenDrop?.(); unlistenHover?.(); unlistenCancel?.(); }
       } catch {
         // Not in Tauri environment — ignore
       }
@@ -1572,11 +1600,12 @@ export default function ChatPanel({ projectPath }: { projectPath?: string | null
 
     setup();
     return () => {
+      disposed = true;
       unlistenDrop?.();
       unlistenHover?.();
       unlistenCancel?.();
     };
-  }, []);
+  }, [studio.visible]);
 
   // ── Mention menu logic ──
   const SPECIAL_COMMANDS: MentionItem[] = [
@@ -1733,34 +1762,54 @@ export default function ChatPanel({ projectPath }: { projectPath?: string | null
       // Slash command: line starts with / and no space yet
       if (lineBeforeCursor.startsWith("/") && !lineBeforeCursor.slice(1).includes(" ")) {
         const query = lineBeforeCursor.slice(1).toLowerCase();
-        const matched = skills.filter(
-          (s) => s.trigger.toLowerCase().includes(query) || s.name.toLowerCase().includes(query)
-        );
-        setSkillMenuItems(matched);
-        setSkillMenuVisible(matched.length > 0);
-        setSkillMenuIndex(0);
-        setSkillTriggerStart(lineStart);
+        const commands: SlashMenuItem[] = builtinCommands
+          .filter((c) => c.name.includes(query) || c.description.toLowerCase().includes(query))
+          .map((c) => ({
+            key: `cmd:${c.name}`,
+            trigger: `/${c.name}`,
+            label: c.description,
+            hint: c.args_hint,
+            tag: COMMAND_GROUP_LABEL[c.group],
+            command: c,
+          }));
+        const matchedSkills: SlashMenuItem[] = skills
+          .filter((s) => s.trigger.toLowerCase().includes(query) || s.name.toLowerCase().includes(query))
+          .map((s) => ({
+            key: `skill:${s.trigger}`,
+            trigger: s.trigger,
+            label: s.description || s.name,
+            hint: "",
+            tag: s.mode,
+            skill: s,
+          }));
+        const extensions=contributions(studio.owner).filter(c=>c.trigger.includes(query) || c.description.toLowerCase().includes(query))
+          .map(c=>({key:"ext:"+c.trigger,trigger:c.trigger,label:c.description,hint:c.plugin,tag:c.tag}));
+        const matched = [...commands, ...matchedSkills, ...extensions];
+        setSlashMenuItems(matched);
+        setSlashMenuVisible(matched.length > 0);
+        setSlashMenuIndex(0);
+        setSlashTriggerStart(lineStart);
         // Close mention menu when slash menu is open
         setMentionVisible(false);
         return;
       }
 
-      setSkillMenuVisible(false);
+      setSlashMenuVisible(false);
       updateMentionMenu(val, cursorPos);
     }, 50);
-  }, [updateMentionMenu, skills]);
+  }, [updateMentionMenu, skills, builtinCommands,studio.owner]);
 
-  const handleSkillSelect = useCallback((skill: SkillDefinition) => {
-    // Replace the /query text with the full trigger + space for arguments
-    const before = input.slice(0, skillTriggerStart);
-    const afterSlash = input.slice(skillTriggerStart);
-    // Find end of the slash command word
-    const afterCmd = afterSlash.replace(/^\/\S*/, "");
-    setInput(before + skill.trigger + " " + afterCmd);
-    setSkillMenuVisible(false);
-    setSkillMenuIndex(0);
+  const handleSlashSelect = useCallback((item: SlashMenuItem) => {
+    // Replace the /query text with the full trigger. Commands that take no
+    // arguments get no trailing space, so Enter runs them straight away.
+    const before = input.slice(0, slashTriggerStart);
+    const afterCmd = input.slice(slashTriggerStart).replace(/^\/\S*/, "");
+    const needsArgs = item.command ? item.command.args_hint !== "" : true;
+    setInput(before + item.trigger + (needsArgs ? " " : "") + afterCmd);
+    setSlashMenuVisible(false);
+    setSlashMenuIndex(0);
     textareaRef.current?.focus();
-  }, [input, skillTriggerStart]);
+  }, [input, slashTriggerStart]);
 
   // ── Image attachment handlers ──
   const removeImage = useCallback((index: number) => {
@@ -1871,20 +1920,23 @@ export default function ChatPanel({ projectPath }: { projectPath?: string | null
     });
 
     // Resend
-    setStreaming(true);
-    await sendChatMessage(
-      sessionId,
-      userMessage,
-      mode,
-      mode === "agent" ? agentId : undefined,
-      undefined,
-      planMode || undefined,
-      undefined,
-      undefined,
-      getEffectiveProjectPath() || undefined,
-    );
-    setStreaming(false);
-  }, [editContent, streaming, sessionId, mode, agentId, planMode, getEffectiveProjectPath]);
+    try {
+      schedule(false,
+        sessionId,
+        userMessage,
+        mode,
+        mode === "agent" ? agentId : undefined,
+        undefined,
+        planMode || undefined,
+        undefined,
+        undefined,
+        getEffectiveProjectPath() || undefined,
+      );
+    } catch (err) {
+      setOutcome("failed");
+      setErrorMessage(String(err));
+    }
+  }, [editContent, streaming, sessionId, mode, agentId, planMode, getEffectiveProjectPath, schedule]);
 
   const handleRegenerate = useCallback(async (assistantIndex: number) => {
     if (streaming) return;
@@ -1903,27 +1955,222 @@ export default function ChatPanel({ projectPath }: { projectPath?: string | null
       return updated;
     });
 
-    setStreaming(true);
-    await sendChatMessage(
-      sessionId,
-      userMessage,
-      mode,
-      mode === "agent" ? agentId : undefined,
-      undefined,
-      planMode || undefined,
-      undefined,
-      undefined,
-      getEffectiveProjectPath() || undefined,
-    );
-    setStreaming(false);
-  }, [streaming, messages, sessionId, mode, agentId, planMode, getEffectiveProjectPath]);
+    try {
+      schedule(false,
+        sessionId,
+        userMessage,
+        mode,
+        mode === "agent" ? agentId : undefined,
+        undefined,
+        planMode || undefined,
+        undefined,
+        undefined,
+        getEffectiveProjectPath() || undefined,
+      );
+    } catch (err) {
+      setOutcome("failed");
+      setErrorMessage(String(err));
+    }
+  }, [streaming, messages, sessionId, mode, agentId, planMode, getEffectiveProjectPath, schedule]);
+
+  // ── Built-in slash command router ──
+  // Intercepted before the text reaches the model: zero tokens, zero API calls.
+  // The names come from the Rust registry, and the default branch reports an
+  // unknown command instead of silently sending it to the LLM.
+
+  const pushCommandOutput = useCallback((echo: string, output: CommandOutput) => {
+    setMessages((prev) => [
+      ...prev,
+      { role: "user", content: echo },
+      { role: "system", content: "", command: output },
+    ]);
+  }, []);
+
+  useEffect(() => {
+    let live = true;
+    Promise.all([getSessionMessages(sessionId), getSessionOverrides(sessionId)])
+      .then(([msgs, ov]) => {
+        if (!live) return;
+        const snapshot = msgs.map(m => ({ role: m.role as Message["role"], content: m.content }));
+        setHistoryStart(historyOffset(msgs.length));
+        savedHistory.current.add(snapshot);
+        setMessages(snapshot);
+        setSessionModelOverride(ov?.model ?? "");
+        setSessionEffort(ov?.effort ?? "");
+        setLevels(ov?.effort_levels ?? []);
+      }).catch(err => { if (live) setErrorMessage(String(err)); })
+      .finally(() => { if (live) setLoading(false); });
+    return () => { live = false; };
+  }, [sessionId]);
+
+  const runBuiltinCommand = useCallback(async (name: string, args: string, echo: string) => {
+    const notice = (text: string, ok = true) => pushCommandOutput(echo, { kind: "notice", text, ok });
+    const trimmed = args.trim();
+    try {
+      switch (name) {
+        case "help":
+          pushCommandOutput(echo, {
+            kind: "markdown",
+            text: await formatBuiltinHelp(trimmed || undefined),
+          });
+          return;
+        case "context":
+          pushCommandOutput(echo, {
+            kind: "context",
+            usage,
+            model: effectiveModel,
+            windowTokens: contextWindow,
+            messageCount: messages.length,
+          });
+          return;
+        case "cost":
+          pushCommandOutput(echo, { kind: "cost", usage, model: effectiveModel, price: modelPrice });
+          return;
+        case "usage":
+          pushCommandOutput(echo, { kind: "usage", usage, model: effectiveModel });
+          return;
+        case "compact": {
+          const report = await compactSessionNow(sessionId, trimmed || undefined);
+          if (!report.compacted) {
+            notice(report.note, false);
+            return;
+          }
+          // The store was rewritten, so reload the transcript rather than leaving
+          // a view that no longer matches what the next turn will see.
+          const persisted = await getSessionMessages(sessionId);
+          setMessages([
+            ...persisted.map((m) => ({ role: m.role as Message["role"], content: m.content })),
+            { role: "user", content: echo },
+            {
+              role: "system",
+              content: "",
+              command: {
+                kind: "notice",
+                text: `${report.note}\ntokens ≈ ${report.tokens_before} → ${report.tokens_after}`,
+                ok: true,
+              },
+            },
+          ]);
+          return;
+        }
+        case "clear":
+          await clearSessionMessages(sessionId);
+          setHistoryStart(0);
+          setMessages([]);
+          setUsage(emptyUsage());
+          notice("已清空当前会话历史。");
+          return;
+        case "rename": {
+          const title = await renameSessionTitle(sessionId, trimmed);
+          studio.onRename(sessionId, title);
+          notice(`会话已重命名为「${title}」。`);
+          return;
+        }
+        case "export": {
+          const out = await exportSessionTranscript(sessionId, trimmed || undefined);
+          notice(`已导出 ${out.message_count} 条消息（${(out.bytes / 1024).toFixed(1)} KB）\n${out.path}`);
+          return;
+        }
+        case "resume": {
+          const list = await getSessions();
+          if (!trimmed) {
+            if (list.length === 0) {
+              notice("还没有可恢复的会话。", false);
+              return;
+            }
+            const rows = list
+              .slice(0, 20)
+              .map((s, i) => `| ${i + 1} | ${s.title || s.id} | ${s.message_count} | ${s.created_at.slice(0, 16).replace("T", " ")} |`)
+              .join("\n");
+            pushCommandOutput(echo, {
+              kind: "markdown",
+              text: `用 \`/resume <序号>\` 或 \`/resume <名称片段>\` 切换。\n\n| # | 标题 | 消息 | 创建 |\n| --- | --- | --- | --- |\n${rows}`,
+            });
+            return;
+          }
+          const index = Number(trimmed);
+          const target =
+            Number.isInteger(index) && index >= 1 && index <= list.length
+              ? list[index - 1]
+              : list.find((s) => s.id === trimmed)
+                ?? list.find((s) => s.title.toLowerCase().includes(trimmed.toLowerCase()));
+          if (!target) {
+            notice(`没有找到会话「${trimmed}」。用 /resume 查看列表。`, false);
+            return;
+          }
+          studio.onSelect(target.id);
+          return;
+        }
+        case "memory": {
+          const dest = await appendQuickMemory(trimmed, true);
+          notice(`已写入${dest}：${trimmed}`);
+          return;
+        }
+        case "model": {
+          if (!trimmed) {
+            const ov = await getSessionOverrides(sessionId);
+            const levels = ov?.effort_levels.join(" | ") || "low | medium | high | max";
+            pushCommandOutput(echo, {
+              kind: "markdown",
+              text: [
+                `当前模型：\`${effectiveModel || "未设置"}\`（${sessionModelOverride ? "本会话覆盖" : "全局设置"}）`,
+                `推理强度：\`${sessionEffort || "默认"}\``,
+                "",
+                `- \`/model <模型名>\` 只对本会话生效，不改全局配置`,
+                `- \`/model clear\` 清除覆盖，回到全局设置`,
+                `- \`/effort <${levels}>\` 调整思考开关与 API 调用预算`,
+              ].join("\n"),
+            });
+            return;
+          }
+          const clearing = /^(clear|reset|default)$/i.test(trimmed);
+          const effective = await setSessionModel(sessionId, clearing ? undefined : trimmed);
+          setSessionModelOverride(effective);
+          notice(clearing
+            ? "已清除本会话模型覆盖，回到全局设置。"
+            : `本会话模型已切换为 ${effective}（不影响全局设置）。`);
+          return;
+        }
+        case "effort": {
+          if (!trimmed) {
+            const ov = await getSessionOverrides(sessionId);
+            const levels = ov?.effort_levels.join(" | ") || "low | medium | high | max";
+            notice(`当前推理强度：${sessionEffort || "默认"}。可选：${levels}；/effort clear 恢复默认。`);
+            return;
+          }
+          const level = await saveEffort(sessionId, trimmed);
+          setSessionEffort(level);
+          notice(level ? `本会话推理强度已设为 ${level}。` : "已恢复默认推理强度。");
+          return;
+        }
+        default:
+          notice(`未知命令 /${name}。输入 /help 查看全部。`, false);
+      }
+    } catch (err) {
+      // Tauri rejects with a string, and these strings are user-facing usage hints.
+      notice(err instanceof Error ? err.message : String(err), false);
+    }
+  }, [
+    pushCommandOutput,
+    studio.onSelect, studio.onRename, projectPath,
+    usage,
+    effectiveModel,
+    contextWindow,
+    modelPrice,
+    messages.length,
+    sessionId,
+    sessionModelOverride,
+    sessionEffort,
+  ]);
 
   const handleSend = useCallback(async () => {
-    if (!input.trim() || streaming) return;
+    if (!input.trim() || streaming || loading || !sessionId) return;
+    setModelMenu(false);
+    if (textareaRef.current) textareaRef.current.style.height = "";
 
     setBudgetExhausted(null); // Clear budget exhausted state
 
-    const userMessage = input.trim();
+    let userMessage = input.trim();
     // Separate file paths from directory paths
     // `@file:line` references are sent as `path:line` so the backend can inject
     // only the referenced line and its surroundings
@@ -1936,7 +2183,25 @@ export default function ChatPanel({ projectPath }: { projectPath?: string | null
     setAttachedFiles([]);
     setAttachedImages([]);
     setMentionVisible(false);
-    setSkillMenuVisible(false);
+    setSlashMenuVisible(false);
+
+    // ── `#` quick memory ──
+    // A bare `#symbol` is still a symbol mention; a note is `#` followed by text
+    // containing whitespace, which a mention query can never be.
+    if (userMessage.startsWith("#") && /\s/.test(userMessage.slice(1))) {
+      const entry = userMessage.slice(1).trim();
+      try {
+        const dest = await appendQuickMemory(entry, true);
+        pushCommandOutput(userMessage, { kind: "notice", text: `已写入${dest}：${entry}`, ok: true });
+      } catch (err) {
+        pushCommandOutput(userMessage, {
+          kind: "notice",
+          text: err instanceof Error ? err.message : String(err),
+          ok: false,
+        });
+      }
+      return;
+    }
 
     // ── Slash command detection ──
     if (userMessage.startsWith("/")) {
@@ -1944,13 +2209,28 @@ export default function ChatPanel({ projectPath }: { projectPath?: string | null
       const trigger = parts[0]; // "/review"
       const arguments_ = parts[1] || "";
 
+      // Built-in commands win over skills and never reach the model.
+      const builtin = builtinCommands.find((c) => `/${c.name}` === trigger.toLowerCase());
+      if (builtin) {
+        if (builtin.args_required && !arguments_.trim()) {
+          pushCommandOutput(userMessage, {
+            kind: "notice",
+            text: `/${builtin.name} 需要参数。用法：/${builtin.name} ${builtin.args_hint}`,
+            ok: false,
+          });
+          return;
+        }
+        await runBuiltinCommand(builtin.name, arguments_, userMessage);
+        return;
+      }
+
       const skill = skills.find((s) => s.trigger === trigger);
       if (skill) {
         // Gather template variables from the editor
         const editor = (window as any).__neocoder_editor;
         const selection = editor?.getSelection?.() || "";
         const filePath = editor?.getFilePath?.() || "";
-        const projectPathFromEditor = editor?.getProjectPath?.() || getEffectiveProjectPath();
+        const projectPathFromEditor = getEffectiveProjectPath();
 
         try {
           const result = await executeSkill({
@@ -1970,7 +2250,6 @@ export default function ChatPanel({ projectPath }: { projectPath?: string | null
 
             const renderedMessage = result.rendered_message;
             setMessages((prev) => [...prev, { role: "user", content: userMessage }]);
-            setStreaming(true);
 
             // Reset agent observability state
             if (result.mode === "agent") {
@@ -1982,7 +2261,7 @@ export default function ChatPanel({ projectPath }: { projectPath?: string | null
               setFileChanges([]);
             }
 
-            await sendChatMessage(
+            schedule(false,
               sessionId,
               renderedMessage,
               result.mode,
@@ -1997,16 +2276,27 @@ export default function ChatPanel({ projectPath }: { projectPath?: string | null
           }
         } catch (err) {
           const errMsg = err instanceof Error ? err.message : String(err);
+          setOutcome("failed");
           setErrorMessage(`Failed to execute skill: ${errMsg}`);
-          setStreaming(false);
           return;
         }
       }
     }
 
+    if(userMessage.startsWith("/")){
+      const [trigger,args=""]=userMessage.split(/\s+(.*)/s);
+      const command=contributions(studio.owner).find(c=>c.trigger===trigger);
+      if(command){
+        const expanded=command.prompt.includes("{{args}}")?command.prompt.replaceAll("{{args}}",()=>args):command.prompt+"\n"+args;
+        if(!confirm(command.plugin+" · "+trigger+" 将按当前模式发送以下内容，是否继续？\n"+expanded)){
+          setInput(userMessage);setAttachedFiles(attachedFiles);setAttachedImages(attachedImages);return;
+        }
+        userMessage=expanded;
+      }
+    }
+
     // ── Normal message flow ──
     setMessages((prev) => [...prev, { role: "user", content: userMessage }]);
-    setStreaming(true);
 
     // Reset agent observability state
     if (mode === "agent") {
@@ -2020,7 +2310,7 @@ export default function ChatPanel({ projectPath }: { projectPath?: string | null
 
     setErrorMessage(null);
     try {
-      await sendChatMessage(
+      schedule(false,
         sessionId,
         userMessage,
         mode,
@@ -2033,26 +2323,42 @@ export default function ChatPanel({ projectPath }: { projectPath?: string | null
       );
     } catch (err) {
       const errMsg = err instanceof Error ? err.message : String(err);
+      setOutcome("failed");
       setErrorMessage(`Failed to send message: ${errMsg}`);
-      setStreaming(false);
     }
-  }, [input, streaming, sessionId, mode, agentId, attachedFiles, skills, projectPath, getEffectiveProjectPath]);
+  }, [
+    input,
+    loading,
+    streaming,
+    sessionId,
+    mode,
+    agentId,
+    attachedFiles,
+    attachedImages,
+    planMode,
+    skills,
+    builtinCommands,
+    studio.owner,
+    runBuiltinCommand,
+    pushCommandOutput,
+    projectPath,
+    getEffectiveProjectPath,
+    schedule,
+  ]);
 
   const handleCancel = useCallback(async () => {
-    setStreaming(false);
-    setBudgetExhausted(null);
-    setPaused(false);
+    const current=queue.snapshot().jobs.find(j=>j.session===sessionId);
+    if(current && pendingJob(current)){queue.cancel(current.id);return;}
+    setStopping(true);
     try {
       const { invoke } = await import("@tauri-apps/api/core");
-      if (mode === "agent") {
-        await invoke("cancel_agent", { sessionId });
-      } else {
-        await invoke("cancel_completion");
-      }
-    } catch {
-      // Not in Tauri
+      await invoke("cancel_agent", { sessionId });
+      setBudgetExhausted(null);
+    } catch (err) {
+      setStopping(false);
+      setErrorMessage(String(err));
     }
-  }, [sessionId, mode]);
+  }, [sessionId]);
 
   // C1: Agent 暂停 / 恢复
   const handlePause = useCallback(async () => {
@@ -2081,7 +2387,6 @@ export default function ChatPanel({ projectPath }: { projectPath?: string | null
     if (streaming || !budgetExhausted) return;
     setBudgetExhausted(null);
     setMessages((prev) => [...prev, { role: "user" as const, content: "Continue with the remaining tasks." }]);
-    setStreaming(true);
     if (mode === "agent") {
       setAgentProgress(null);
       setAgentLogs([]);
@@ -2091,7 +2396,7 @@ export default function ChatPanel({ projectPath }: { projectPath?: string | null
       setFileChanges([]);
     }
     try {
-      await sendChatMessage(
+      schedule(true,
         sessionId,
         "Continue with the remaining tasks.",
         mode,
@@ -2104,50 +2409,14 @@ export default function ChatPanel({ projectPath }: { projectPath?: string | null
       );
     } catch (err) {
       const errMsg = err instanceof Error ? err.message : String(err);
+      setOutcome("failed");
       setErrorMessage(`Failed to continue: ${errMsg}`);
-      setStreaming(false);
     }
-  }, [streaming, budgetExhausted, sessionId, mode, agentId, planMode, getEffectiveProjectPath]);
+  }, [streaming, budgetExhausted, sessionId, mode, agentId, planMode, getEffectiveProjectPath, schedule]);
 
-  const currentAgent = agents.find((a) => a.id === agentId);
-
-  const handleNewSession = useCallback(async () => {
-    const id = await createNewSession();
-    if (id) {
-      setSessionId(id);
-      setMessages([]);
-      setShowSessionList(false);
-      // Refresh session list
-      const list = await getSessions();
-      if (list.length > 0) setSessions(list);
-    }
-  }, []);
-
-  const handleSwitchSession = useCallback(async (sid: string) => {
-    setSessionId(sid);
-    setShowSessionList(false);
-    // Load session message history from backend
-    try {
-      const msgs = await getSessionMessages(sid);
-      if (msgs.length > 0) {
-        setMessages(msgs.map((m: SessionMessage) => ({
-          role: m.role as "user" | "assistant",
-          content: m.content,
-        })));
-      } else {
-        setMessages([]);
-      }
-    } catch {
-      setMessages([]);
-    }
-  }, []);
-
-  const handleDeleteSession = useCallback(async (sid: string, e: React.MouseEvent) => {
-    e.stopPropagation();
-    await deleteSessionApi(sid);
-    const list = await getSessions();
-    setSessions(list.length > 0 ? list : []);
-  }, []);
+  useEffect(() => {
+    if (studio.selected && needsInput && !studio.visible) studio.onChat();
+  }, [needsInput, studio.selected]);
 
   async function handleAnswerQuestion(answers: string[]) {
     if (!questionDialog) return;
@@ -2174,26 +2443,27 @@ export default function ChatPanel({ projectPath }: { projectPath?: string | null
   }
 
   function handleKeyDown(e: React.KeyboardEvent) {
-    // When skill menu is open, intercept arrow keys / Enter / Escape
-    if (skillMenuVisible && skillMenuItems.length > 0) {
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+    // When the slash menu is open, intercept arrow keys / Enter / Escape
+    if (slashMenuVisible && slashMenuItems.length > 0) {
       if (e.key === "ArrowDown") {
         e.preventDefault();
-        setSkillMenuIndex((prev) => (prev + 1) % skillMenuItems.length);
+        setSlashMenuIndex((prev) => (prev + 1) % slashMenuItems.length);
         return;
       }
       if (e.key === "ArrowUp") {
         e.preventDefault();
-        setSkillMenuIndex((prev) => (prev - 1 + skillMenuItems.length) % skillMenuItems.length);
+        setSlashMenuIndex((prev) => (prev - 1 + slashMenuItems.length) % slashMenuItems.length);
         return;
       }
       if (e.key === "Enter" && !e.shiftKey) {
         e.preventDefault();
-        handleSkillSelect(skillMenuItems[skillMenuIndex]);
+        handleSlashSelect(slashMenuItems[slashMenuIndex] ?? slashMenuItems[0]);
         return;
       }
       if (e.key === "Escape") {
         e.preventDefault();
-        setSkillMenuVisible(false);
+        setSlashMenuVisible(false);
         return;
       }
     }
@@ -2226,115 +2496,51 @@ export default function ChatPanel({ projectPath }: { projectPath?: string | null
     }
   }
 
-  return (
-    <div className={`chat-panel${dragOver ? " drag-over" : ""}`} onDrop={handleDrop} onDragOver={handleDragOver} onDragLeave={handleDragLeave}>
-      <div className="chat-header">
-        <h3>
-          Chat
-          {streaming && <span className="chat-streaming-indicator">●</span>}
-        </h3>
-        <div className="chat-header-actions">
-          <div className="chat-mode-selector">
-            <select
-              className="settings-select"
-              style={{ width: 90, fontSize: 11, padding: "2px 6px" }}
-              value={mode}
-              onChange={(e) => setMode(e.target.value as any)}
-            >
-              <option value="ask">Ask</option>
-              <option value="edit">Edit</option>
-              <option value="agent">Agent</option>
-            </select>
-            {mode === "agent" && agents.length > 0 && (
-              <select
-                className="settings-select"
-                style={{ width: 110, fontSize: 11, padding: "2px 6px", marginLeft: 4 }}
-                value={agentId}
-                onChange={(e) => setAgentId(e.target.value)}
-              >
-                {agents.map((a) => (
-                  <option key={a.id} value={a.id} title={a.description}>
-                    {a.name}
-                  </option>
-                ))}
-              </select>
-            )}
-          </div>
-          <button className="chat-new-btn" onClick={handleNewSession} title="New Session">
-            +
-          </button>
-          <button
-            className="chat-new-btn"
-            onClick={() => { setShowSessionList(!showSessionList); getSessions().then(setSessions); }}
-            title="Session History"
-            style={{ fontSize: 14 }}
-          >
-            ☰
-          </button>
-        </div>
-      </div>
+  function suggest(text: string) {
+    setInput(value => value ? value + "\n" + text : text);
+    textareaRef.current?.focus();
+  }
 
-      {showSessionList && sessions.length > 0 && (
-        <div className="chat-session-list">
-          {sessions.map((s) => (
-            <div
-              key={s.id}
-              className={`chat-session-item ${s.id === sessionId ? "active" : ""}`}
-              onClick={() => handleSwitchSession(s.id)}
-            >
-              <span className="chat-session-title">{s.title || s.id.substring(0, 8)}</span>
-              <span className="chat-session-meta">
-                {s.message_count} msgs
-                <button
-                  className="chat-session-delete"
-                  onClick={(e) => handleDeleteSession(s.id, e)}
-                  title="Delete"
-                >×</button>
-              </span>
-            </div>
-          ))}
-        </div>
-      )}
-
+  const visibleStart = historyOffset(messages.length, historyStart, editingIndex);
+  return <>
+    {(studio.selected || editingIndex !== null || needsInput) && <main className={`conversation${studio.docked ? " docked" : ""}${messages.length ? "" : " empty"}`}
+      style={{ display: studio.visible ? "flex" : "none", width: studio.docked ? studio.panelWidth : undefined }}>
+      {studio.docked && <div className="side-panel-resizer" onMouseDown={studio.onResize}/>}
+      <div className={`chat-panel${dragOver ? " drag-over" : ""}`} onDrop={handleDrop} onDragOver={handleDragOver} onDragLeave={handleDragLeave}>
+      {!studio.rail && <button className="quick-new" onClick={() => studio.onNew()} title="新建任务"><SquarePen size={16}/></button>}
+      {studio.tree && <div className="tree-strip">
+        <GitBranch size={14}/><span title={studio.tree.path}>{studio.tree.branch}</span>
+        <button onClick={() => navigator.clipboard.writeText(studio.tree!.path)}>复制目录</button>
+        <button disabled={streaming || loading} onClick={studio.onRelease} title="只移除干净的工作树，保留分支">移除工作树</button>
+      </div>}
       <div className="chat-messages">
-        {messages.length === 0 && (
-          <div className="chat-welcome">
-            <div className="chat-welcome-icon">💡</div>
-            <p>Ask me anything about your code</p>
-            <p className="chat-welcome-hint">
-              {mode === "ask" && "Questions & answers about your codebase"}
-              {mode === "edit" && "Describe code changes you want to make"}
-              {mode === "agent" && currentAgent
-                ? `Agent mode: ${currentAgent.name} - ${currentAgent.description}`
-                : mode === "agent"
-                ? "Full agent mode with tool access"
-                : ""}
-            </p>
-            <div className="chat-suggestions">
-              <button className="chat-suggestion" onClick={() => setInput("Explain the current file")}>
-                Explain code
-              </button>
-              <button className="chat-suggestion" onClick={() => setInput("Find a bug in this code")}>
-                Find bugs
-              </button>
-              <button className="chat-suggestion" onClick={() => setInput("Write tests for this function")}>
-                Write tests
-              </button>
-            </div>
-          </div>
-        )}
+        {!messages.length && <div className="start-task">
+          <div className="start-mark"><Sparkles size={23} strokeWidth={1.7}/></div>
+          <h1>今天想完成什么任务？</h1>
+          <button onClick={projectPath ? studio.onManage : studio.onOpen}>
+            <FolderOpen size={16}/>{projectPath?.split(/[\\/]/).pop() || "打开项目"}<ChevronDown size={14}/>
+          </button>
+        </div>}
 
         {agentProgress && <AgentProgressBar progress={agentProgress} />}
 
         {trimNotice && <div className="trim-notice">{trimNotice}</div>}
 
-        {messages.map((msg, i) => (
+        <EditRoot.Provider value={projectPath || ""}>
+        {visibleStart > 0 && <button className="older-messages"
+          onClick={() => setHistoryStart(Math.max(0, visibleStart - historyPage))}>
+          加载更早消息 · 剩余 {visibleStart} 条
+        </button>}
+        {messages.slice(visibleStart).map((msg, index) => {
+          const i = visibleStart + index;
+          return (
           <div key={i} className={`chat-message ${msg.role}`}>
             <div className="chat-message-header">
               <span className="chat-message-role">
-                {msg.role === "user" ? "You"
+                {msg.role === "user" ? "你"
                   : msg.role === "thinking" ? "NeoCoder"
                   : msg.role === "tool" ? "Agent"
+                  : msg.role === "system" ? "命令"
                   : "NeoCoder"}
               </span>
               <div className="chat-message-actions">
@@ -2344,33 +2550,22 @@ export default function ChatPanel({ projectPath }: { projectPath?: string | null
                     onClick={() => handleStartEdit(i)}
                     title="Edit message"
                   >
-                    ✏️
+                    <Pencil size={13}/>
                   </button>
                 )}
                 {msg.role === "user" && (
                   <button
                     className="chat-message-action-btn"
                     onClick={async () => {
+                      if (streaming || loading) return;
                       const newSessionId = await forkSession(sessionId, i);
                       if (newSessionId) {
-                        // Switch to the new session
-                        const sessions = await getSessions();
-                        const newSession = sessions.find(s => s.id === newSessionId);
-                        if (newSession) {
-                          setSessionId(newSessionId);
-                          setMessages([]);
-                          // Load messages from the new session
-                          const msgs = await getSessionMessages(newSessionId);
-                          setMessages(msgs.map(m => ({
-                            role: m.role as "user" | "assistant" | "tool",
-                            content: m.content,
-                          })));
-                        }
+                        studio.onSelect(newSessionId);
                       }
                     }}
                     title="Branch from here (create new session from this point)"
                   >
-                    🔀
+                    <GitFork size={13}/>
                   </button>
                 )}
                 {msg.role === "assistant" &&
@@ -2382,7 +2577,7 @@ export default function ChatPanel({ projectPath }: { projectPath?: string | null
                       onClick={() => handleRegenerate(i)}
                       title="Regenerate response"
                     >
-                      🔄
+                      <RefreshCw size={13}/>
                     </button>
                   )}
               </div>
@@ -2418,6 +2613,17 @@ export default function ChatPanel({ projectPath }: { projectPath?: string | null
                     </button>
                   </div>
                 </div>
+              ) : msg.role === "system" ? (
+                msg.command ? (
+                  <CommandOutputView
+                    output={msg.command}
+                    markdown={(text) => (
+                      <ReactMarkdown components={markdownComponents}>{text}</ReactMarkdown>
+                    )}
+                  />
+                ) : (
+                  <ReactMarkdown components={markdownComponents}>{msg.content}</ReactMarkdown>
+                )
               ) : msg.role === "assistant" ? (
                 <ReactMarkdown components={markdownComponents}>
                   {msg.content}
@@ -2438,10 +2644,17 @@ export default function ChatPanel({ projectPath }: { projectPath?: string | null
               )}
             </div>
           </div>
-        ))}
+        );})}
+        </EditRoot.Provider>
         {todoList.length > 0 && <TodoListCard todos={todoList} />}
-        {fileChanges.length > 0 && <DiffCard changes={fileChanges} />}
-        {streaming && messages[messages.length - 1]?.role !== "assistant" && (
+        {fileChanges.length > 0 && <button className="review-link" onClick={studio.onReview}>
+          <FileDiff size={16}/>{fileChanges.length} 个文件已修改 · {studio.reviewOpen ? "关闭审查" : "查看变更"}<ChevronRight size={15}/>
+        </button>}
+        {job && (queued || job.phase==="interrupted" || job.phase==="failed") &&
+          <button className="review-link" onClick={()=>studio.onQueue(true)}>
+            <ListChecks size={15}/>{queued ? waitReason(job,queue.snapshot().jobs) : job.phase==="failed"?"执行失败":"等待恢复"} · 打开任务中心
+          </button>}
+        {streaming && !queued && messages[messages.length - 1]?.role !== "assistant" && (
           <div className="chat-message assistant">
             <div className="chat-message-header">
               <span className="chat-message-role">NeoCoder</span>
@@ -2456,8 +2669,14 @@ export default function ChatPanel({ projectPath }: { projectPath?: string | null
         <div ref={messagesEndRef} />
       </div>
 
-      <LogPanel logs={agentLogs} open={logPanelOpen} onToggle={() => setLogPanelOpen(!logPanelOpen)} />
+      {agentLogs.length > 0 && <ExecutionReport logs={agentLogs}/>}
+      {agentLogs.length > 0 && <LogPanel logs={agentLogs} open={logPanelOpen} onToggle={() => setLogPanelOpen(!logPanelOpen)} />}
 
+      {configureRun && mode === "agent" && !streaming && <AutonomyPanel
+        key={memoryRoot} project={memoryRoot} value={autonomy}
+        apply={next=>{setAutonomy(next);setConfigureRun(false);}}
+        close={()=>setConfigureRun(false)}/>}
+      {studio.sharedBusy && <div className="shared-warning">其他任务正在使用此目录。并行修改同一文件可能冲突，建议新建独立工作树。</div>}
       {errorMessage && (
         <div className="chat-error-banner">
           <span className="chat-error-icon">⚠</span>
@@ -2512,26 +2731,27 @@ export default function ChatPanel({ projectPath }: { projectPath?: string | null
           onSelect={handleMentionSelect}
         />
 
-        {/* Skill slash-command menu */}
-        {skillMenuVisible && skillMenuItems.length > 0 && (
+        {/* Slash-command menu: built-in commands first, then user skills */}
+        {slashMenuVisible && slashMenuItems.length > 0 && (
           <div className="mention-menu skill-menu" style={{ bottom: 60, left: 0 }}>
-            {skillMenuItems.map((skill, idx) => (
+            {slashMenuItems.map((item, idx) => (
               <div
-                key={skill.trigger}
-                className={`mention-item skill-menu-item ${idx === skillMenuIndex ? "selected" : ""}`}
+                key={item.key}
+                className={`mention-item skill-menu-item ${idx === slashMenuIndex ? "selected" : ""}`}
                 onMouseDown={(e) => {
                   e.preventDefault();
-                  handleSkillSelect(skill);
+                  handleSlashSelect(item);
                 }}
               >
-                <span className="mention-icon">⚡</span>
+                <span className="mention-icon">{item.command ? "⌘" : "⚡"}</span>
                 <div className="mention-info">
-                  <span className="mention-label">{skill.trigger}</span>
-                  {skill.description && (
-                    <span className="mention-desc">{skill.description}</span>
-                  )}
+                  <span className="mention-label">
+                    {item.trigger}
+                    {item.hint && <span className="slash-args-hint"> {item.hint}</span>}
+                  </span>
+                  {item.label && <span className="mention-desc">{item.label}</span>}
                 </div>
-                <span className="mention-type-tag">{skill.mode}</span>
+                <span className="mention-type-tag">{item.tag}</span>
               </div>
             ))}
           </div>
@@ -2541,49 +2761,113 @@ export default function ChatPanel({ projectPath }: { projectPath?: string | null
           ref={textareaRef}
           className="chat-input"
           rows={2}
-          placeholder="Ask something... (@file, @codebase, /skill, paste images)"
+          placeholder="描述任务，输入 @ 引用文件，/ 查看命令…"
           value={input}
           onChange={handleInputChange}
           onKeyDown={handleKeyDown}
           onPaste={handlePaste}
-          disabled={streaming}
+          disabled={streaming || loading}
+          onInput={e => { const el = e.currentTarget; el.style.height = "auto"; el.style.height = Math.min(el.scrollHeight, 180) + "px"; }}
         />
         <div className="chat-input-actions">
+          <div className="chat-mode-selector">
+            <select
+              className="settings-select"
+              aria-label="工作模式" disabled={streaming}
+              value={mode}
+              onChange={e => { setMode(e.target.value as typeof mode); setPlanMode(false); }}
+            >
+              <option value="ask">Ask</option>
+              <option value="edit">Edit</option>
+              <option value="agent">Agent</option>
+            </select>
+            {mode === "agent" && agents.length > 0 && (
+              <select
+                className="settings-select"
+                aria-label="Agent" disabled={streaming}
+                value={agentId}
+                onChange={(e) => setAgentId(e.target.value)}
+              >
+                {agents.map((a) => (
+                  <option key={a.id} value={a.id} title={a.description}>
+                    {a.name}
+                  </option>
+                ))}
+              </select>
+            )}
+          </div>
+
           <button
             className="chat-image-btn"
             onClick={handleImagePicker}
-            title="Attach images (or paste/drag)"
+            title="添加图片，也可粘贴或拖放"
             disabled={streaming}
           >
-            🖼️
+            <Paperclip size={16}/>
           </button>
           {mode === "agent" && (
             <button
               className={`chat-plan-btn ${planMode ? "active" : ""}`}
-              onClick={() => setPlanMode(!planMode)}
-              title="Toggle Planning Mode (read-only analysis)"
+              aria-pressed={planMode} onClick={() => setPlanMode(!planMode)}
+              title="规划模式（只读分析）"
               disabled={streaming}
             >
               {planMode ? "Plan ON" : "Plan"}
             </button>
           )}
-          <button
-            className="chat-send-btn"
-            onClick={handleSend}
-            disabled={!input.trim() || streaming}
-          >
-            {streaming ? "..." : "Send"}
+          {mode === "agent" && <button className={autonomy ? "chat-plan-btn active" : "chat-plan-btn"}
+            disabled={streaming || !projectPath} aria-expanded={configureRun}
+            title={projectPath ? "智能上下文、协作规划与自动验证" : "请先打开项目"}
+            onClick={()=>setConfigureRun(open=>!open)}>
+            {autonomy ? "自主 · " + (autonomy.check || (autonomy.teamwork ? "规划" : "上下文")) : "自主"}
+          </button>}
+          <button className="model-toggle" aria-expanded={modelMenu} disabled={streaming}
+            onClick={() => setModelMenu(v => !v)} title="模型与推理强度">
+            <span>{effectiveModel || "默认模型"}{sessionEffort && " · " + sessionEffort}</span><ChevronDown size={13}/>
           </button>
+          {modelMenu && <form className="model-menu" onKeyDown={e => { if (e.key === "Escape") { e.stopPropagation(); setModelMenu(false); } }}
+            onSubmit={async e => {
+              e.preventDefault();
+              const form = new FormData(e.currentTarget);
+              const id = sessionId;
+              try {
+                const model = String(form.get("model")).trim();
+                const effort = String(form.get("effort") || "");
+                if (model !== sessionModelOverride) {
+                  const next = await setSessionModel(id, model || undefined);
+                  if (activeId.current !== id) return;
+                  setSessionModelOverride(next);
+                }
+                if (levels.length && effort !== sessionEffort) {
+                  const next = await saveEffort(id, effort || undefined);
+                  if (activeId.current !== id) return;
+                  setSessionEffort(next);
+                }
+                setModelMenu(false);
+              } catch (err) { setErrorMessage(String(err)); }
+            }}>
+            <label>会话模型<input autoFocus name="model" placeholder={chatModel || "留空使用默认模型"} defaultValue={sessionModelOverride}/></label>
+            {levels.length > 0 && <label>推理强度<select name="effort" defaultValue={sessionEffort}>
+              <option value="">默认</option>{levels.map(l => <option key={l}>{l}</option>)}
+            </select></label>}
+            {effectiveModel && <small>上下文窗口 {contextWindow > 0 ? contextWindow.toLocaleString() : modelContextWindow(effectiveModel)}</small>}
+            <div><button type="button" onClick={() => setModelMenu(false)}>取消</button><button type="submit">应用</button></div>
+          </form>}
+          <button className="model-toggle" aria-label="调度设置与任务依赖" title="调度设置与任务依赖" onClick={()=>studio.onQueue(true)}>
+            <ListChecks size={15}/>{!streaming && (studio.options.deps.length || studio.options.priority!==1 || studio.options.retries) ? "已配置" : ""}
+          </button>
+          {!streaming && <button className="chat-send-btn" title="发送 (Enter)" onClick={handleSend}
+            disabled={!input.trim() || loading || !sessionId}><ArrowUp size={18}/></button>}
           {streaming && (
             <button
               className="chat-cancel-btn"
-              onClick={handleCancel}
-              title="Cancel"
+              onClick={handleCancel} disabled={stopping}
+              title="取消当前任务"
             >
-              ■ Cancel
+              {queued ? "取消排队" : stopping ? "停止中…" : "■ 停止"}
             </button>
           )}
-          {streaming && mode === "agent" && (
+          {streaming && !queued && mode === "agent" && (
             paused ? (
               <button
                 className="chat-continue-btn"
@@ -2614,7 +2898,13 @@ export default function ChatPanel({ projectPath }: { projectPath?: string | null
         </div>
       </div>
 
-      {questionDialog && (
+      {!messages.length && <div className="starter-actions">
+        {projectPath && !studio.tree && <button onClick={() => studio.onNew(true)} title="从 HEAD 创建新分支，不复制未提交修改"><GitBranch size={15}/>新建独立任务</button>}
+        <button onClick={() => suggest("分析当前项目的架构、主要功能和入口文件。")}><BookOpen size={15}/>分析项目</button>
+        <button onClick={() => suggest("查看当前变更，找出可能的错误和回归风险。")}><Bug size={15}/>审查代码</button>
+        <button onClick={() => suggest("为当前代码补充测试，覆盖正常流程与边界条件。")}><FlaskConical size={15}/>编写测试</button>
+      </div>}
+      {studio.selected && questionDialog && (
         <AskQuestionDialog
           payload={questionDialog}
           onAnswer={handleAnswerQuestion}
@@ -2622,7 +2912,7 @@ export default function ChatPanel({ projectPath }: { projectPath?: string | null
         />
       )}
 
-      {planDialog && (
+      {studio.selected && planDialog && (
         <PlanCard
           payload={planDialog}
           onApprove={handleApprovePlan}
@@ -2632,7 +2922,7 @@ export default function ChatPanel({ projectPath }: { projectPath?: string | null
         />
       )}
 
-      {confirmDialog && (
+      {studio.selected && confirmDialog && (
         <ConfirmDangerDialog
           payload={confirmDialog}
           onAllow={() => {
@@ -2646,7 +2936,13 @@ export default function ChatPanel({ projectPath }: { projectPath?: string | null
         />
       )}
     </div>
-  );
+    </main>}
+    <aside className="review-pane" style={{ display: studio.reviewOpen ? "flex" : "none", width: studio.panelWidth }}>
+      <div className="side-panel-resizer" onMouseDown={studio.onResize}/>
+      <ReviewPanel sessionId={sessionId} changes={fileChanges} onFile={studio.onFile} onRefresh={studio.onRefresh} onClose={studio.onReview}
+        onHistory={studio.onCheckpoints} project={projectPath} running={streaming}/>
+    </aside>
+  </>;
 }
 
 function mockResponse(message: string, mode: string): string {

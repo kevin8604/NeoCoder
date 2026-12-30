@@ -138,6 +138,109 @@ fn test_blocked_paths_take_priority() {
 }
 
 #[test]
+fn confirm_path_is_a_decision_not_a_sandbox_error() {
+    let dir = std::env::temp_dir().join(format!("neocoder-confirm-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let checker = SandboxChecker::new(
+        SandboxConfig {
+            permissions: PermissionRules {
+                confirm_write_paths: vec![dir.to_string_lossy().into_owned()],
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        None,
+    );
+
+    let file = dir.join("a.txt");
+    let project_path = dir.to_str().unwrap();
+    assert!(checker.check_path(&file, Some(project_path), true).is_ok());
+    assert!(
+        checker
+            .requires_path_confirmation(&file, Some(project_path))
+            .is_some()
+    );
+    std::fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn confirm_path_decision_resolves_relative_to_project() {
+    let dir = std::env::temp_dir().join(format!(
+        "neocoder-confirm-relative-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let checker = SandboxChecker::new(
+        SandboxConfig {
+            permissions: PermissionRules {
+                confirm_write_paths: vec![dir.to_string_lossy().into_owned()],
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        None,
+    );
+
+    let reason = checker.requires_path_confirmation(Path::new("a.txt"), dir.to_str());
+    assert!(reason.is_some());
+    std::fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn confirm_path_decision_defers_to_hard_denial() {
+    let dir = std::env::temp_dir().join(format!("neocoder-confirm-deny-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let checker = SandboxChecker::new(
+        SandboxConfig {
+            blocked_paths: vec![dir.to_string_lossy().into_owned()],
+            permissions: PermissionRules {
+                confirm_write_paths: vec![dir.to_string_lossy().into_owned()],
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        None,
+    );
+
+    let file = dir.join("a.txt");
+    let project_path = dir.to_str().unwrap();
+    assert!(checker.check_path(&file, Some(project_path), true).is_err());
+    assert!(
+        checker
+            .requires_path_confirmation(&file, Some(project_path))
+            .is_none()
+    );
+    std::fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn auto_allowed_path_skips_confirmation() {
+    let dir = std::env::temp_dir().join(format!("neocoder-confirm-auto-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let checker = SandboxChecker::new(
+        SandboxConfig {
+            permissions: PermissionRules {
+                confirm_write_paths: vec![dir.to_string_lossy().into_owned()],
+                auto_allow_paths: vec![dir.to_string_lossy().into_owned()],
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        None,
+    );
+
+    let file = dir.join("a.txt");
+    let project_path = dir.to_str().unwrap();
+    assert!(checker.check_path(&file, Some(project_path), true).is_ok());
+    assert!(
+        checker
+            .requires_path_confirmation(&file, Some(project_path))
+            .is_none()
+    );
+    std::fs::remove_dir(dir).unwrap();
+}
+
+#[test]
 fn test_permissive_allows_read_anywhere() {
     let checker = permissive_checker();
     let result = checker.check_path(Path::new("/etc/hosts"), None, false);
@@ -239,6 +342,73 @@ fn test_custom_blocked_commands() {
     );
     assert!(checker.check_command("pip install evil-package").is_err());
     assert!(checker.check_command("cargo build").is_ok());
+}
+
+#[test]
+fn confirm_command_is_a_decision_not_a_sandbox_error() {
+    let checker = SandboxChecker::new(
+        SandboxConfig {
+            permissions: PermissionRules {
+                confirm_commands: vec!["npm publish".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        None,
+    );
+    assert!(checker.check_command("npm publish").is_ok());
+    assert!(
+        checker
+            .requires_command_confirmation("npm publish")
+            .is_some()
+    );
+    assert!(
+        checker
+            .requires_command_confirmation("cargo check")
+            .is_none()
+    );
+}
+
+#[test]
+fn confirm_command_decision_defers_to_hard_denial() {
+    let checker = SandboxChecker::new(
+        SandboxConfig {
+            blocked_commands: vec!["npm publish".into()],
+            permissions: PermissionRules {
+                confirm_commands: vec!["npm publish".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        None,
+    );
+    assert!(checker.check_command("npm publish").is_err());
+    assert!(
+        checker
+            .requires_command_confirmation("npm publish")
+            .is_none()
+    );
+}
+
+#[test]
+fn auto_allowed_command_skips_confirmation() {
+    let checker = SandboxChecker::new(
+        SandboxConfig {
+            permissions: PermissionRules {
+                confirm_commands: vec!["npm publish".into()],
+                auto_allow_commands: vec!["npm publish".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        None,
+    );
+    assert!(checker.check_command("npm publish").is_ok());
+    assert!(
+        checker
+            .requires_command_confirmation("npm publish")
+            .is_none()
+    );
 }
 
 // ── URL checking tests ──
@@ -400,4 +570,59 @@ fn test_config_serde_roundtrip() {
     let deserialized: SandboxConfig = serde_json::from_str(&json).unwrap();
     assert_eq!(deserialized.mode, config.mode);
     assert_eq!(deserialized.max_file_size_mb, config.max_file_size_mb);
+}
+
+#[test]
+fn restricted_profiles_take_precedence_over_allow_lists() {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().to_str();
+    let file = d.path().join("App.tsx");
+    std::fs::write(&file, "ok").unwrap();
+    for mode in [SandboxMode::Readonly, SandboxMode::Workspace] {
+        let writable = mode == SandboxMode::Workspace;
+        let mut config = SandboxConfig {
+            mode,
+            ..Default::default()
+        };
+        config
+            .permissions
+            .auto_allow_paths
+            .push(d.path().to_string_lossy().into_owned());
+        config
+            .permissions
+            .auto_allow_commands
+            .push("npm test".into());
+        let policy = SandboxChecker::new(config, None);
+        assert!(policy.check_path(&file, root, false).is_ok());
+        assert_eq!(policy.check_path(&file, root, true).is_ok(), writable);
+        for f in [".env.local", ".git/config", "private.pem", "../outside.rs"] {
+            assert!(policy.check_path(&d.path().join(f), root, false).is_err());
+        }
+        assert!(policy.check_command("npm test").is_err());
+        assert!(policy.check_url("https://example.com").is_err());
+        for name in [
+            "dispatch_agent",
+            "run_tests",
+            "unknown_mcp",
+            "web_fetch",
+            "delete_file",
+        ] {
+            assert!(
+                policy
+                    .authorize_tool(name, &serde_json::json!({}), root)
+                    .is_err()
+            );
+        }
+        assert!(
+            policy
+                .authorize_tool("read_file", &serde_json::json!({"path":"App.tsx"}), root)
+                .is_ok()
+        );
+        assert_eq!(
+            policy
+                .authorize_tool("edit", &serde_json::json!({"file_path":"App.tsx"}), root)
+                .is_ok(),
+            writable
+        );
+    }
 }

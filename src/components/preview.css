@@ -1,0 +1,29 @@
+.preview-pane {
+  display:flex; flex-direction:column; flex:1; min-width:0; min-height:0;
+  padding:12px; gap:10px; overflow:auto; color:var(--text-primary);
+  font-size:12px; line-height:1.55; overflow-wrap:anywhere;
+}
+.preview-pane :is(header,nav,form,footer) {display:flex; gap:5px; align-items:center; flex-wrap:wrap}
+.preview-pane header {font-size:14px; font-weight:600; gap:8px; padding-right:28px}
+.preview-pane small {font-weight:400; color:var(--text-secondary)}
+.preview-pane :is(button, input:not([type=checkbox]), textarea) {
+  color:inherit; font:inherit; background:var(--bg-primary); border:1px solid var(--border-color,#8884);
+  padding:5px 8px; border-radius:7px;
+}
+.preview-pane button {display:inline-flex; gap:4px; justify-content:center; align-items:center; cursor:pointer; min-height:29px}
+.preview-pane button:disabled {opacity:.45; cursor:default}
+.preview-pane button:is(:hover,[aria-pressed=true]):enabled {color:var(--accent); background:var(--bg-active)}
+.preview-pane form input {flex:1; min-width:95px}
+.preview-pane textarea {width:100%;resize:vertical}
+.preview-pane footer small {width:100%}
+.preview-canvas {position:relative; min-height:160px; flex:1 0 26vh; background:var(--bg-tertiary,#8881); border:1px solid #8884; border-radius:9px; overflow:auto; display:flex}
+.preview-canvas>div,.preview-canvas>p {margin:auto}
+.preview-canvas>p {padding:24px; max-width:305px; color:var(--text-secondary); text-align:center}
+.preview-canvas img {display:block;width:100%;outline-offset:-2px}
+.picked-box {position:absolute;outline:2px solid #3589e7; background:#3894ed33; pointer-events:none}
+.preview-pane article {overflow:auto; min-height:75px; max-height:26vh; flex-shrink:0}
+.preview-pane p {margin:3px 0;color:var(--text-secondary)}
+.preview-pane p[role=alert] {color:var(--error,#d65750)}
+.preview-pane article>div {padding:8px 0; border-bottom:1px solid #8883}
+.preview-pane .preview-hit {display:flex; flex-direction:column; align-items:flex-start; width:100%; text-align:left; margin:4px 0}
+.preview-pane pre {white-space:pre-wrap; word-break:break-word; font-size:11px; margin:4px 0; user-select:text}

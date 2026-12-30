@@ -86,6 +86,43 @@ impl MemoryManager {
         sessions.clear_messages(session_id)
     }
 
+    /// Every persisted message, oldest first — no token budget. Used by the
+    /// `/export` and `/compact` command paths, which need the whole transcript
+    /// rather than what currently fits in the window.
+    pub fn load_all_messages(&self, session_id: &str) -> Result<Vec<ChatMessage>, String> {
+        let sessions = self
+            .sessions
+            .lock()
+            .map_err(|e| format!("Lock error: {}", e))?;
+        sessions.load_messages(session_id)
+    }
+
+    pub fn update_session_title(&self, session_id: &str, title: &str) -> Result<(), String> {
+        let sessions = self
+            .sessions
+            .lock()
+            .map_err(|e| format!("Lock error: {}", e))?;
+        sessions.update_title(session_id, title)
+    }
+
+    /// Overwrite the transcript in place (used after compaction). Sequence
+    /// numbers are renumbered from 0 so no stale file survives past the end.
+    pub fn replace_messages(
+        &self,
+        session_id: &str,
+        messages: &[ChatMessage],
+    ) -> Result<(), String> {
+        let sessions = self
+            .sessions
+            .lock()
+            .map_err(|e| format!("Lock error: {}", e))?;
+        sessions.clear_messages(session_id)?;
+        for (seq, msg) in messages.iter().enumerate() {
+            sessions.save_message(session_id, msg, seq as u32)?;
+        }
+        Ok(())
+    }
+
     pub fn delete_session(&self, session_id: &str) -> Result<(), String> {
         let sessions = self
             .sessions

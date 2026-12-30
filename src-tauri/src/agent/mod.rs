@@ -1,3 +1,4 @@
+pub mod autonomy;
 pub mod checkpoint;
 pub mod cloud;
 pub mod context;
@@ -7,6 +8,7 @@ pub mod eval;
 pub mod failure_lessons;
 pub mod hooks;
 pub mod loop_detector;
+pub mod slash;
 pub mod sub_agent;
 pub mod task_summarizer;
 pub mod tdd;
@@ -324,6 +326,7 @@ pub type PauseControl =
     std::sync::Mutex<std::collections::HashMap<String, (Arc<AtomicBool>, Arc<Notify>)>>;
 
 pub struct AgentInstance {
+    autonomy: Option<autonomy::Options>,
     pub agent_id: String,
     app: tauri::AppHandle,
     session_id: String,
@@ -482,9 +485,7 @@ impl AgentInstance {
             merged.extend(mcp_tools);
             merged
         };
-        let indexer = app
-            .try_state::<Arc<CodeIndexer>>()
-            .map(|s| s.inner().clone());
+        let indexer = crate::commands::search::scoped_index(&app, project_path.as_deref());
         let question_awaiters = app
             .try_state::<QuestionAwaiters>()
             .map(|s| s.inner().clone());
@@ -570,7 +571,7 @@ impl AgentInstance {
         }
 
         // Filter tool_definitions by agent_def.tool_names if provided
-        let tool_definitions = if let Some(def) = agent_def {
+        let mut tool_definitions = if let Some(def) = agent_def {
             all_tool_definitions
                 .into_iter()
                 .filter(|t| def.tool_names.contains(&t.name))
@@ -579,6 +580,7 @@ impl AgentInstance {
             all_tool_definitions
         };
 
+        tool_definitions.retain(|tool| sandbox.allows_tool(&tool.name));
         let agent_id = agent_def
             .map(|d| d.id.clone())
             .unwrap_or_else(|| "agent".into());
@@ -599,6 +601,7 @@ impl AgentInstance {
             hook_file_snapshots.clone(),
             file_snapshot_store.clone(),
             hook_config_dir,
+            Some(sandbox.clone()),
         );
 
         let context_window = crate::config::model_context_window(&chat_model);
@@ -618,10 +621,12 @@ impl AgentInstance {
             session_id: session_id.clone(),
             messages,
             tool_definitions,
+            autonomy: None,
             executor: Arc::new(executor),
             tool_ctx: ToolContext {
                 project_path,
                 indexer,
+                delete_file_io: Arc::new(crate::agent::tools::RealDeleteFileIo),
                 sandbox,
                 lsp_manager: app
                     .try_state::<Arc<LspManager>>()
@@ -1229,6 +1234,21 @@ impl AgentInstance {
             }
         }
 
+        let mut autonomous = if let Some(options) = self.autonomy.take() {
+            let run = self.prepare(options).await;
+            if self.cancelled.load(Ordering::Relaxed) {
+                self.emit_cancelled();
+                return Err("Agent cancelled by user".into());
+            }
+            let run = run?;
+            let memory = self.memory_context.get_or_insert_with(String::new);
+            memory.push_str("\n\n");
+            memory.push_str(&run.brief);
+            Some(run)
+        } else {
+            None
+        };
+
         // Tool definitions are now filtered per-iteration based on execution_phase
 
         let mut iteration = 0;
@@ -1393,6 +1413,9 @@ impl AgentInstance {
                 });
             }
 
+            if autonomous.is_some() && iteration > 0 && iteration.is_multiple_of(3) {
+                self.compress_tool_history();
+            }
             // Proactive task-progress summarization (before emergency compaction)
             self.summarize_task_progress_if_needed().await;
 
@@ -1684,6 +1707,39 @@ impl AgentInstance {
                         }
                     }
 
+                    let mut text = text;
+                    if let Some(run) = autonomous.as_mut() {
+                        let result = tokio::select! {
+                            result = self.verify(run) => result,
+                            _ = self.wait_for_cancel() => Err("任务已取消".into()),
+                        };
+                        if self.cancelled.load(Ordering::Relaxed) {
+                            self.emit_cancelled();
+                            return Err("Agent cancelled by user".into());
+                        }
+                        match result {
+                            Ok(autonomy::Verdict::Pass(evidence)) => text.push_str(&evidence),
+                            Ok(autonomy::Verdict::Fix(feedback)) => {
+                                self.messages.push(llm::ChatMessage {
+                                    role: "user".into(),
+                                    content: feedback,
+                                    images: None,
+                                    tool_calls: None,
+                                    tool_call_id: None,
+                                });
+                                iteration += 1;
+                                continue;
+                            }
+                            Err(error) => {
+                                self.emit_edit_diff();
+                                self.log_agent_event(crate::memory::agent_log::LogEntryType::Error {
+                                    message: error.clone(),
+                                }).await;
+                                self.record_telemetry_end("error", iteration, Some(&error)).await;
+                                return Err(error);
+                            }
+                        }
+                    }
                     self.log_agent_event(crate::memory::agent_log::LogEntryType::Completed {
                         final_text: text.clone(),
                     })
@@ -1835,6 +1891,21 @@ impl AgentInstance {
                     let mut batch_has_failure = false;
 
                     for (i, tc) in tool_calls.iter().enumerate() {
+                        if let Err(reason) = self.tool_ctx.sandbox.authorize_tool(
+                            &tc.name,
+                            &tc.arguments,
+                            self.tool_ctx.project_path.as_deref(),
+                        ) {
+                            self.emit_log("warn", &reason);
+                            self.messages.push(llm::ChatMessage {
+                                role: "tool".into(),
+                                content: format!("Error: Sandbox blocked: {reason}"),
+                                images: None,
+                                tool_calls: None,
+                                tool_call_id: Some(tc.id.clone()),
+                            });
+                            continue;
+                        }
                         // Check cancellation before each tool execution
                         if self.cancelled.load(Ordering::Relaxed) {
                             self.emit_cancelled();
@@ -2317,15 +2388,27 @@ impl AgentInstance {
                     {
                         let manager =
                             checkpoint::CheckpointManager::new(self.tool_ctx.project_path.clone());
+                        let message_count = if let Some(chat_state) =
+                            self.app.try_state::<crate::commands::chat::ChatState>()
+                        {
+                            crate::commands::chat::persisted_message_count(
+                                &chat_state.memory,
+                                &self.session_id,
+                            )
+                            .await
+                        } else {
+                            None
+                        };
                         match manager
-                            .create(
+                            .create_detached(
                                 iteration as u32,
                                 modified_files.clone(),
                                 format!("Iteration {}", iteration),
                             )
                             .await
                         {
-                            Ok(cp) => {
+                            Ok(mut cp) => {
+                                cp.message_count = message_count;
                                 if let Ok(mut store) = store.lock() {
                                     store
                                         .entry(self.session_id.clone())
@@ -2668,7 +2751,9 @@ impl AgentInstance {
                 llm::LlmResponse::Text(text) => {
                     self.emit_log("info", "Sub-agent completed with text response");
                     self.emit_edit_diff();
-                    self.emit_finished(&text);
+                    // A delegated child shares the session id. Only its parent
+                    // may finish the queue job after the verification gate.
+                    self.finalize_todos();
                     return Ok(text);
                 }
                 llm::LlmResponse::ToolCalls {
@@ -2711,6 +2796,21 @@ impl AgentInstance {
 
                     // 3. 逐个执行工具并推送结果（不处理 dispatch 动作）
                     for (i, tc) in tool_calls.iter().enumerate() {
+                        if let Err(reason) = self.tool_ctx.sandbox.authorize_tool(
+                            &tc.name,
+                            &tc.arguments,
+                            self.tool_ctx.project_path.as_deref(),
+                        ) {
+                            self.emit_log("warn", &reason);
+                            self.messages.push(llm::ChatMessage {
+                                role: "tool".into(),
+                                content: format!("Error: Sandbox blocked: {reason}"),
+                                images: None,
+                                tool_calls: None,
+                                tool_call_id: Some(tc.id.clone()),
+                            });
+                            continue;
+                        }
                         // Check cancellation before each tool execution
                         if self.cancelled.load(Ordering::Relaxed) {
                             self.emit_cancelled();
@@ -2903,7 +3003,7 @@ impl AgentInstance {
                     "Sub-agent soft exit: produced summary after budget exhaustion",
                 );
                 self.emit_edit_diff();
-                self.emit_finished(&text);
+                self.finalize_todos();
                 Ok(text)
             }
             _ => {
@@ -3513,6 +3613,9 @@ impl AgentInstance {
 
         // Inject PROJECT_RULES.md from project root
         if let Some(ref pp) = self.tool_ctx.project_path {
+            if crate::commands::worktree::is_managed(Some(pp)) {
+                prompt.push_str(&format!("\n\nWork in the isolated Git worktree at {pp}. Use paths relative to this root. Do not switch branches or edit another checkout."));
+            }
             let rules_path = std::path::Path::new(pp).join("PROJECT_RULES.md");
             if rules_path.exists()
                 && let Ok(content) = std::fs::read_to_string(&rules_path)
@@ -3666,27 +3769,21 @@ impl AgentInstance {
             return;
         }
 
-        // Save snapshots to global state for accept/reject
-        if let Some(snapshots_state) = self
-            .app
-            .try_state::<crate::commands::project::FileSnapshots>()
-        {
-            crate::commands::project::save_snapshots(
-                snapshots_guard.clone(),
-                snapshots_state.inner(),
-            );
-        }
-
+        let mut review = std::collections::HashMap::new();
         let mut changes: Vec<FileChange> = Vec::new();
 
         for (path, original) in snapshots_guard.iter() {
-            let current = std::fs::read_to_string(path).unwrap_or_default();
-            if original == &current {
+            let edited = std::fs::read_to_string(path).ok();
+            let current = edited.as_deref().unwrap_or_default();
+            if original == current {
                 continue;
             } // 无变化
 
-            let hunks = compute_diff(original, &current);
+            let hunks = compute_diff(original, current);
             if !hunks.is_empty() {
+                review.insert(path.clone(), crate::commands::project::ReviewFile {
+                    original: original.clone(), edited,
+                });
                 changes.push(FileChange {
                     file_path: path.clone(),
                     hunks,
@@ -3694,6 +3791,9 @@ impl AgentInstance {
             }
         }
 
+        if let Some(store) = self.app.try_state::<crate::commands::project::FileSnapshots>() {
+            crate::commands::project::save_snapshots(&self.session_id, review, store.inner());
+        }
         if !changes.is_empty() {
             log::info!("[emit_edit_diff] emitting {} file changes", changes.len());
             let _ = self.app.emit(
@@ -3951,6 +4051,7 @@ pub async fn run_agent(
     agent_def: Option<&AgentDefinition>,
     plan_mode: bool,
     memory_context: Option<String>,
+    autonomy: Option<autonomy::Options>,
 ) -> Result<String, String> {
     let mut agent = AgentInstance::new(
         app.clone(),
@@ -3966,6 +4067,7 @@ pub async fn run_agent(
         agent_def,
         memory_context,
     );
+    agent.autonomy = autonomy;
     agent.plan_mode = plan_mode;
     agent.execution_phase = if plan_mode {
         ExecutionPhase::Planning

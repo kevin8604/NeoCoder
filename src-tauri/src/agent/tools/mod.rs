@@ -53,11 +53,114 @@ pub mod write_file;
 #[cfg(test)]
 mod tests;
 
+/// Filesystem operations observed by the delete tools.
+///
+/// The real implementation always performs the requested operation. Tests can
+/// supply a recording implementation without replacing deletion itself.
+pub trait DeleteFileIo: Send + Sync {
+    fn metadata(&self, path: &std::path::Path) -> std::io::Result<std::fs::Metadata>;
+    fn symlink_metadata(&self, path: &std::path::Path) -> std::io::Result<std::fs::Metadata>;
+    fn read_to_string(&self, path: &std::path::Path) -> std::io::Result<String>;
+    fn read_dir(&self, path: &std::path::Path) -> std::io::Result<std::fs::ReadDir>;
+}
+
+pub struct RealDeleteFileIo;
+
+pub(crate) fn is_link_metadata(metadata: &std::fs::Metadata) -> bool {
+    if metadata.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        metadata.file_attributes() & 0x400 != 0 // FILE_ATTRIBUTE_REPARSE_POINT
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Return true when a delete target resolves to the configured project root.
+/// `checked` is the canonical path returned by the sandbox when available.
+pub(crate) fn is_project_root_target(
+    path: &std::path::Path,
+    checked: &std::path::Path,
+    project_path: Option<&str>,
+) -> bool {
+    let Some(project) = project_path.map(std::path::Path::new) else {
+        return false;
+    };
+    let project_canonical = std::fs::canonicalize(project).ok();
+    let target_canonical = std::fs::canonicalize(checked).ok();
+    if let (Some(project), Some(target)) = (&project_canonical, &target_canonical)
+        && paths_equal(project, target)
+    {
+        return true;
+    }
+    if let Some(project) = &project_canonical
+        && paths_equal(project, checked)
+    {
+        return true;
+    }
+    paths_equal(&lexically_normalize(path), &lexically_normalize(project))
+}
+
+fn lexically_normalize(path: &std::path::Path) -> std::path::PathBuf {
+    use std::path::Component;
+    let mut normalized = std::path::PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            _ => normalized.push(component.as_os_str()),
+        }
+    }
+    normalized
+}
+
+fn paths_equal(left: &std::path::Path, right: &std::path::Path) -> bool {
+    #[cfg(windows)]
+    {
+        left.components()
+            .map(|part| part.as_os_str().to_string_lossy().to_lowercase())
+            .eq(right
+                .components()
+                .map(|part| part.as_os_str().to_string_lossy().to_lowercase()))
+    }
+    #[cfg(not(windows))]
+    {
+        left == right
+    }
+}
+
+impl DeleteFileIo for RealDeleteFileIo {
+    fn metadata(&self, path: &std::path::Path) -> std::io::Result<std::fs::Metadata> {
+        std::fs::metadata(path)
+    }
+
+    fn symlink_metadata(&self, path: &std::path::Path) -> std::io::Result<std::fs::Metadata> {
+        std::fs::symlink_metadata(path)
+    }
+
+    fn read_to_string(&self, path: &std::path::Path) -> std::io::Result<String> {
+        std::fs::read_to_string(path)
+    }
+
+    fn read_dir(&self, path: &std::path::Path) -> std::io::Result<std::fs::ReadDir> {
+        std::fs::read_dir(path)
+    }
+}
+
 /// 工具执行上下文 —— 所有工具共享的运行时环境
 #[derive(Clone)]
 pub struct ToolContext {
     pub project_path: Option<String>,
     pub indexer: Option<Arc<CodeIndexer>>,
+    /// Filesystem seam used by delete tools; defaults to the real filesystem.
+    pub delete_file_io: Arc<dyn DeleteFileIo>,
     /// Sandbox security checker for path/command/URL validation
     pub sandbox: Arc<SandboxChecker>,
     /// LSP manager for precise symbol resolution (optional; tools fall back to heuristics)
@@ -168,6 +271,9 @@ impl ToolExecutor {
     /// Execute a tool by name with timeout protection.
     /// Returns error string if not found, or timeout message if execution exceeds limit.
     pub async fn execute(&self, name: &str, args: serde_json::Value, ctx: &ToolContext) -> String {
+        if let Err(reason) = ctx.sandbox.authorize_tool(name, &args, ctx.project_path.as_deref()) {
+            return format!("Error: Sandbox blocked: {reason}");
+        }
         let tool = self.get(name);
         match tool {
             Some(tool) => {

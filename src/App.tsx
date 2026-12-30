@@ -1,25 +1,36 @@
+import { lazy, Suspense, useSyncExternalStore, type ReactNode } from "react";
+import {signal} from "./components/workflowStore";
+import { auditLabel, audits, listenAudits, onSaved } from "./components/auditStore";
+import { MonitorPlay, PanelRight, SquareTerminal, Code2, MessagesSquare, FolderOpen, X, FileDiff } from "lucide-react";
 import { useState, useCallback, useEffect, useRef } from "react";
-import ChatPanel from "./components/ChatPanel";
+import { GitMerge, ListChecks } from "lucide-react";
+import WatchCenter from "./components/WatchCenter";
+import TaskWorkspace, { type TaskTree } from "./components/TaskWorkspace";
 import StatusBar from "./components/StatusBar";
-import Settings from "./components/Settings";
-import SearchPanel from "./components/SearchPanel";
-import ContextMenu from "./components/ContextMenu";
-import CodeEditor from "./components/CodeEditor";
-import FileExplorer from "./components/FileExplorer";
-import CloudAgentPanel from "./components/CloudAgentPanel";
-import CheckpointPanel from "./components/CheckpointPanel";
-import AgentTimelinePanel from "./components/AgentTimelinePanel";
-import EvalPanel from "./components/EvalPanel";
-import FailureLessonsPanel from "./components/FailureLessonsPanel";
-import TerminalPanel from "./components/TerminalPanel";
-import DependencyGraph from "./components/DependencyGraph";
-import MemoryPanel from "./components/MemoryPanel";
-import InsightsPanel from "./components/InsightsPanel";
-import WorkspacePicker from "./components/WorkspacePicker";
-import { PanelLeft, Search, ListTree, Square, MessageSquare, Sparkles, BookOpen, Wrench, Landmark, Shapes, Box, Layers, MapPin, Folder, Tag, Zap, Target, Circle, Braces, FileCode, FileCode2, FileJson, FileText, File, Globe, Database, Coffee, Palette, FileCog, FileType } from "lucide-react";
-import { openProject, getLspSymbols, requestCompletion, cycleCompletion, triggerAutoReview, checkLocalModel, activateWorkspace, removeWorkspace, renameWorkspace, type LSPSymbol, type Workspace } from "./hooks/useTauri";
 
-type View = "editor" | "chat" | "settings" | "search" | "cloud" | "graph" | "memory" | "insights" | "checkpoints" | "timeline" | "eval" | "lessons";
+import ContextMenu from "./components/ContextMenu";
+
+import { PanelLeft, Search, ListTree, Square, MessageSquare, Sparkles, BookOpen, Wrench, Landmark, Shapes, Box, Layers, MapPin, Folder, Tag, Zap, Target, Circle, Braces, FileCode, FileCode2, FileJson, FileText, File, Globe, Database, Coffee, Palette, FileCog, FileType } from "lucide-react";
+import { openProject, getLspSymbols, requestCompletion, cycleCompletion, checkLocalModel, activateWorkspace, removeWorkspace, renameWorkspace, type LSPSymbol, type Workspace } from "./hooks/useTauri";
+
+const Settings = lazy(() => import("./components/Settings"));
+const SearchPanel = lazy(() => import("./components/SearchPanel"));
+const CodeEditor = lazy(() => import("./components/CodeEditor"));
+const FileExplorer = lazy(() => import("./components/FileExplorer"));
+const CloudAgentPanel = lazy(() => import("./components/CloudAgentPanel"));
+const CheckpointPanel = lazy(() => import("./components/CheckpointPanel"));
+const AgentTimelinePanel = lazy(() => import("./components/AgentTimelinePanel"));
+const EvalPanel = lazy(() => import("./components/EvalPanel"));
+const FailureLessonsPanel = lazy(() => import("./components/FailureLessonsPanel"));
+const TerminalPanel = lazy(() => import("./components/TerminalPanel"));
+const DependencyGraph = lazy(() => import("./components/DependencyGraph"));
+const MemoryPanel = lazy(() => import("./components/MemoryPanel"));
+const InsightsPanel = lazy(() => import("./components/InsightsPanel"));
+const WorkspacePicker = lazy(() => import("./components/WorkspacePicker"));
+const loadingTool = <div role="status" className="tool-loading">加载中…</div>;
+
+const PreviewPanel = lazy(() => import("./components/PreviewPanel"));
+type View = "preview" | "review" | "editor" | "chat" | "settings" | "search" | "cloud" | "graph" | "memory" | "insights" | "checkpoints" | "timeline" | "eval" | "lessons";
 /** Wire names of the backend `Theme` enum mapped to `data-theme` slugs. */
 type ThemeSlug = "dark" | "light" | "github-light" | "one-dark" | "solarized-light" | "solarized-dark";
 type SplitMode = "none" | "horizontal" | "vertical";
@@ -45,11 +56,61 @@ interface OpenFile {
   path: string;
   name: string;
   content: string;
+  saved: string;
+  revision?: number;
+}
+
+// Keep drafts and in-flight work alive after first use. Stateless views may
+// opt out to release graph layouts and stop polling when hidden.
+function ToolView({ active, release, children }: {
+  active: boolean;
+  release?: boolean;
+  children: ReactNode;
+}) {
+  const [visited, setVisited] = useState(active);
+  useEffect(() => {
+    if (active && !release) setVisited(true);
+  }, [active, release]);
+  if (!active && (release || !visited)) return null;
+  return (
+    <div className="side-panel-view" style={{ display: active ? "flex" : "none" }}>
+      <Suspense fallback={loadingTool}>{children}</Suspense>
+    </div>
+  );
 }
 
 function App() {
-  const [activeView, setActiveView] = useState<View>("editor");
-  const [projectPath, setProjectPath] = useState<string | null>(null);
+  const [activeView, setActiveView] = useState<View>("chat");
+  const [rail, setRail] = useState(() => window.innerWidth >= 840);
+  useEffect(() => {
+    const compact = window.matchMedia("(max-width: 839px)");
+    const update = () => setRail(!compact.matches);
+    compact.addEventListener("change", update);
+    return () => compact.removeEventListener("change", update);
+  }, []);
+  const [dock, setDock] = useState(false);
+  const [editing, setEditing] = useState(false);
+  const [running, setRunning] = useState(0);
+  const [waiting, setWaiting] = useState(0);
+  const reports=useSyncExternalStore(listenAudits,audits);
+  const [scope, setScope] = useState<{ id: string; tree?: TaskTree }>({ id: "" });
+  const [changeCount, setChangeCount] = useState(0);
+  const [taskTitle, setTaskTitle] = useState("");
+  const toolsOpen = activeView !== "chat" && activeView !== "editor" && activeView !== "review";
+  function selectView(view: View) {
+    if (view === "editor" || view === "chat") setEditing(view === "editor");
+    setActiveView(view);
+    if (window.innerWidth < 840) setRail(false);
+  }
+  function toggleTool(view: View) {
+    selectView(activeView === view ? (editing ? "editor" : "chat") : view);
+  };
+  const [queueOpen,setQueueOpen]=useState(false);
+  const [deliveryOpen, setDeliveryOpen] = useState(false);
+  const [settingsReady, setSettingsReady] = useState(false);
+  const [project, setProjectPath] = useState<string | null>(null);
+  const projectPath = scope.tree?.path || project;
+  const root = projectPath || "";
   const [workspaces, setWorkspaces] = useState<Workspace[]>([]);
   const [activeWorkspace, setActiveWorkspace] = useState<Workspace | null>(null);
   const [showWorkspacePicker, setShowWorkspacePicker] = useState(false);
@@ -58,8 +119,20 @@ function App() {
   const [localModelRunning, setLocalModelRunning] = useState<boolean | null>(null);
   const [showExplorer, setShowExplorer] = useState(true);
   const [showTerminal, setShowTerminal] = useState(false);
-  const [openFiles, setOpenFiles] = useState<OpenFile[]>([]);
-  const [activeFile, setActiveFile] = useState<string | null>(null);
+  const [terminals, setTerminals] = useState<Record<string, string>>({});
+  useEffect(() => {
+    if (showTerminal && scope.id && !(scope.id in terminals)) setTerminals(prev => ({ ...prev, [scope.id]: root }));
+  }, [showTerminal, scope, root]);
+  const [tabs, setTabs] = useState<Record<string, OpenFile[]>>({});
+  const [focus, setFocus] = useState<Record<string, string | null>>({});
+  const openFiles = tabs[root] || [];
+  const activeFile = focus[root] || null;
+  const setOpenFiles = useCallback((update: React.SetStateAction<OpenFile[]>) => {
+    setTabs(prev => ({ ...prev, [root]: typeof update === "function" ? update(prev[root] || []) : update }));
+  }, [root]);
+  const setActiveFile = useCallback((file: string | null) => {
+    setFocus(prev => ({ ...prev, [root]: file }));
+  }, [root]);
   const [contextMenu, setContextMenu] = useState<{
     x: number;
     y: number;
@@ -137,7 +210,7 @@ function App() {
         if (localStorage.getItem("neocoder-keybindings") === "vim") setKeybindings("vim");
       }
     }
-    loadTheme();
+    void loadTheme().finally(() => setSettingsReady(true));
   }, []);
 
   // ── Local model (Ollama) health polling ────────────────────────
@@ -283,27 +356,52 @@ function App() {
     }, 400);
   }, [activeFile]);
 
-  const handleFileSelect = useCallback(async (path: string, line?: number) => {
-    try {
-      const { invoke } = await import("@tauri-apps/api/core");
-      const content = await invoke<string>("read_file", { path });
-      const name = path.split("\\").pop() || path.split("/").pop() || path;
+  const confirmDiscard = useCallback((filter: (f: OpenFile) => boolean = () => true) => {
+    const dirty = openFiles.filter(f => filter(f) && f.content !== f.saved);
+    return !dirty.length || window.confirm("放弃以下文件的未保存修改？\n" + dirty.map(f => f.name).join("\n"));
+  }, [openFiles]);
 
-      setOpenFiles((prev) => {
-        if (prev.find((f) => f.path === path)) return prev;
-        return [...prev, { path, name, content }];
-      });
-      setActiveFile(path);
-    } catch {
-      // Browser dev mode — add file without content
-      const name = path.split("\\").pop() || path.split("/").pop() || path;
-      setOpenFiles((prev) => {
-        if (prev.find((f) => f.path === path)) return prev;
-        return [...prev, { path, name, content: `// ${name}\n// Opened from ${path}\n` }];
-      });
-      setActiveFile(path);
+  const refreshOpenFile = useCallback(async (path: string) => {
+    const folder = Object.keys(tabs).find(k => tabs[k].some(f => f.path === path));
+    if (folder === undefined) return;
+    const { invoke } = await import("@tauri-apps/api/core");
+    const content = await invoke<string>("read_file", { path });
+    setTabs(prev => ({ ...prev, [folder]: (prev[folder] || []).map(f => f.path === path && f.content === f.saved && f.content !== content
+      ? { ...f, content, saved: content, revision: (f.revision || 0) + 1 } : f) }));
+  }, [tabs]);
+
+  const jump=useRef<{path:string;line:number}|null>(null);
+  const finishJump=useCallback(()=>{
+    const editor=(window as any).__neocoder_editor;
+    if(jump.current && editor?.getFilePath?.()===jump.current.path){
+      const {line}=jump.current;
+      jump.current=null;
+      editor.goToLine(line);
     }
-  }, []);
+  },[]);
+  useEffect(()=>{
+    window.addEventListener("neocoder-editor-ready",finishJump);
+    return ()=>window.removeEventListener("neocoder-editor-ready",finishJump);
+  },[finishJump]);
+  const handleFileSelect = useCallback(async (path: string, line?: number) => {
+    const name = path.split(/[\\/]/).pop() || path;
+    const existing = openFiles.find(f => f.path === path);
+    try {
+      if (existing) {
+        if (existing.content === existing.saved) await refreshOpenFile(path);
+      } else {
+        const { invoke } = await import("@tauri-apps/api/core");
+        const content = "__TAURI_INTERNALS__" in window
+          ? await invoke<string>("read_file", { path }) : "// " + name;
+        setOpenFiles(prev => prev.some(f => f.path === path) ? prev : [...prev, { path, name, content, saved: content }]);
+      }
+      setActiveFile(path);
+      jump.current=line?{path,line}:null;
+      if(line)requestAnimationFrame(finishJump);
+    } catch (err) {
+      window.alert("打开文件失败：" + String(err));
+    }
+  }, [openFiles, refreshOpenFile, root]);
 
   const handleOpenProject = useCallback(async () => {
     try {
@@ -319,8 +417,6 @@ function App() {
             return [ws, ...rest];
           });
           setProjectPath(ws.path);
-          setOpenFiles([]);
-          setActiveFile(null);
         }
       }
     } catch {
@@ -328,15 +424,16 @@ function App() {
       const path = prompt("Enter project path:", projectPath || "d:\\workspace\\NeoCoder");
       if (path) {
         setProjectPath(path);
-        setOpenFiles([]);
-        setActiveFile(null);
       }
     }
+    if (window.innerWidth < 840) setRail(false);
     setShowWorkspacePicker(false);
-  }, [projectPath]);
+  }, [project, projectPath, confirmDiscard]);
 
   /** Switch to a registered workspace (swaps watcher / index / skills). */
   const handleActivateWorkspace = useCallback(async (ws: Workspace) => {
+    if (window.innerWidth < 840) setRail(false);
+    if (ws.path === project) { setShowWorkspacePicker(false); return true; }
     const result = await activateWorkspace(ws.id);
     if (result) {
       setActiveWorkspace(result);
@@ -345,13 +442,13 @@ function App() {
         return [result, ...rest];
       });
       setProjectPath(result.path);
-      setOpenFiles([]);
-      setActiveFile(null);
     }
     setShowWorkspacePicker(false);
-  }, []);
+    return !!result;
+  }, [project, projectPath, confirmDiscard]);
 
   const handleRemoveWorkspace = useCallback(async (id: string) => {
+    if (activeWorkspace?.id === id && !confirmDiscard()) return;
     const ok = await removeWorkspace(id);
     if (ok) {
       setWorkspaces((prev) => {
@@ -364,7 +461,7 @@ function App() {
         return rest;
       });
     }
-  }, [activeWorkspace]);
+  }, [activeWorkspace, running, confirmDiscard]);
 
   const handleRenameWorkspace = useCallback(async (id: string, name: string) => {
     const ok = await renameWorkspace(id, name);
@@ -377,6 +474,7 @@ function App() {
   }, []);
 
   const closeFile = useCallback((path: string) => {
+    if (!confirmDiscard(f => f.path === path)) return;
     setOpenFiles((prev) => {
       const idx = prev.findIndex((f) => f.path === path);
       const updated = prev.filter((f) => f.path !== path);
@@ -388,14 +486,14 @@ function App() {
       }
       return updated;
     });
-  }, [activeFile]);
+  }, [activeFile, confirmDiscard, root]);
 
   // File content update
   const handleContentChange = useCallback((path: string, content: string) => {
     setOpenFiles((prev) =>
       prev.map((f) => (f.path === path ? { ...f, content } : f))
     );
-  }, []);
+  }, [root]);
 
   // Completion event handling (sent from backend via Tauri events)
   useEffect(() => {
@@ -532,7 +630,7 @@ function App() {
 
   const handleSearchSelect = useCallback((path: string, line?: number) => {
     handleFileSelect(path, line);
-    setActiveView("editor");
+    selectView("editor");
   }, [handleFileSelect]);
 
   const handleTabContextMenu = useCallback(
@@ -543,32 +641,17 @@ function App() {
     []
   );
 
-  const closeTab = useCallback(
-    (path: string) => {
-      setOpenFiles((prev) => {
-        const idx = prev.findIndex((f) => f.path === path);
-        const updated = prev.filter((f) => f.path !== path);
-        if (path === activeFile && updated.length > 0) {
-          const newIdx = Math.min(idx, updated.length - 1);
-          setActiveFile(updated[newIdx].path);
-        } else if (path === activeFile) {
-          setActiveFile(null);
-        }
-        return updated;
-      });
-    },
-    [activeFile]
-  );
-
   const closeOtherTabs = useCallback((path: string) => {
-    setOpenFiles((prev) => prev.filter((f) => f.path === path));
+    if (!confirmDiscard(f => f.path !== path)) return;
+    setOpenFiles(prev => prev.filter(f => f.path === path));
     setActiveFile(path);
-  }, []);
+  }, [confirmDiscard]);
 
   const closeAllTabs = useCallback(() => {
+    if (!confirmDiscard()) return;
     setOpenFiles([]);
     setActiveFile(null);
-  }, []);
+  }, [confirmDiscard]);
 
   const copyFilePath = useCallback((path: string) => {
     navigator.clipboard.writeText(path);
@@ -583,43 +666,39 @@ function App() {
       const { invoke } = await import("@tauri-apps/api/core");
       await invoke("write_file", { path: activeFile, content: currentFile.content });
 
+      setOpenFiles(prev => prev.map(f => f.path === activeFile ? { ...f, saved: currentFile.content } : f));
+    } catch (err) {
+      window.alert("保存失败：" + String(err));
+      return;
+    }
+    try {
+      const { invoke } = await import("@tauri-apps/api/core");
+      if(project && scope.id)signal({trigger:"save",sessionId:scope.id,project,detail:activeFile || ""});
       // Check if auto-review on save is enabled
       if (projectPath) {
         const settings = await invoke<any>("get_settings");
-        if (settings?.auto_review_on_save) {
-          // Trigger auto review (non-blocking)
-          triggerAutoReview(projectPath).then((result) => {
-            if (result) {
-              // Switch to chat view to show review results
-              setActiveView("chat");
-              // The review prompt will be sent via the chat system
-              console.log("[AutoReview] Review triggered, session:", result.sessionId);
-            }
-          }).catch((e) => {
-            console.warn("[AutoReview] Failed to trigger review:", e);
-          });
-        }
+        if(settings?.auto_review_on_save && scope.id && project)onSaved({sessionId:scope.id,project});
       }
     } catch {
-      // Browser fallback
-      console.log("Save not available in browser mode");
+      console.warn("无法读取自动审查配置");
     }
-  }, [currentFile, activeFile, projectPath]);
+  }, [currentFile, activeFile, projectPath, project, scope.id]);
 
   // ── Global Keyboard Shortcuts ───────────────────────────────────
   useEffect(() => {
     function handleKeyDown(e: KeyboardEvent) {
+      if (document.querySelector("dialog[open]")) return;
       const mod = e.ctrlKey || e.metaKey;
 
       // Ctrl+S / Cmd+S: Save file
-      if (mod && e.key === "s") {
+      if (editing && mod && e.key === "s") {
         e.preventDefault();
         handleSaveFile();
         return;
       }
 
       // Ctrl+W / Cmd+W: Close current tab
-      if (mod && e.key === "w" && activeFile) {
+      if (editing && mod && e.key === "w" && activeFile) {
         e.preventDefault();
         closeFile(activeFile);
         return;
@@ -628,14 +707,16 @@ function App() {
       // Ctrl+B / Cmd+B: Toggle explorer
       if (mod && e.key === "b") {
         e.preventDefault();
-        setShowExplorer((prev) => !prev);
+        if (editing) setShowExplorer((prev) => !prev);
+        else setRail(v => !v);
         return;
       }
 
       // Ctrl+Shift+F / Cmd+Shift+F: Open search
       if (mod && e.shiftKey && e.key === "F") {
         e.preventDefault();
-        setActiveView("search");
+        if (projectPath) setActiveView("search");
+        else handleOpenProject();
         return;
       }
 
@@ -645,8 +726,8 @@ function App() {
           handleDismissCompletion();
           return;
         }
-        if (activeView !== "editor") {
-          setActiveView("editor");
+        if (toolsOpen || activeView === "review") {
+          selectView(editing ? "editor" : "chat");
           return;
         }
       }
@@ -654,7 +735,8 @@ function App() {
       // Ctrl+\: Toggle chat panel
       if (mod && e.key === "\\") {
         e.preventDefault();
-        setActiveView((prev) => prev === "chat" ? "editor" : "chat");
+        if (editing) { setActiveView("editor"); setDock(v => !v); }
+        else selectView("editor");
         return;
       }
 
@@ -675,24 +757,73 @@ function App() {
 
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [activeFile, currentFile, completionText, completionId, activeView, handleSaveFile, handleDismissCompletion, closeFile, showTerminal]);
+  }, [activeFile, currentFile, completionText, completionId, activeView, handleSaveFile, handleDismissCompletion, closeFile, showTerminal, editing, projectPath, running]);
 
   return (
-    <div className="app-container">
+    <div className={`app-container studio ${editing ? "editing" : "working"}`}>
+      <header className="workspace-bar">
+        <button aria-label="切换任务栏" title="项目与任务" onClick={() => setRail(v => !v)}><PanelLeft size={17}/></button>
+        <strong>NeoCoder</strong>
+        <button className="project-link" title={projectPath || "打开项目"} onClick={() => projectPath ? setShowWorkspacePicker(true) : handleOpenProject()}>
+          <FolderOpen size={15}/>{activeWorkspace?.name || projectPath?.split(/[\\/]/).pop() || "打开项目"}
+        </button>
+        <span className="thread-title">{taskTitle}</span>
+        {running > 0 && <button className="live" onClick={() => setRail(true)}>{running} 个任务运行中{waiting ? " · " + waiting + " 待确认" : ""}</button>}
+        <button title={editing ? "任务" : "编辑器"} onClick={() => selectView(editing ? "chat" : "editor")}>
+          {editing ? <MessagesSquare size={16}/> : <Code2 size={16}/>}<span>{editing ? "任务" : "编辑器"}</span>
+        </button>
+        {editing && <button title="侧边对话" aria-pressed={dock && !toolsOpen} onClick={() => { setDock(!dock); setActiveView("editor"); }}><PanelRight size={16}/></button>}
+        <button title="任务中心" aria-label="任务中心" onClick={()=>setQueueOpen(true)}><ListChecks size={16}/><span>任务中心</span></button>
+        <WatchCenter/>
+        <button title="开发预览与调试" aria-pressed={activeView==="preview"} onClick={()=>toggleTool("preview")}><MonitorPlay size={16}/><span>预览</span></button>
+        <button title="终端" aria-pressed={showTerminal} onClick={() => setShowTerminal(v => !v)}><SquareTerminal size={16}/></button>
+        {project && scope.id && <button title="任务变更与分支合并" onClick={() => setDeliveryOpen(true)}><GitMerge size={16}/><span>变更{reports[scope.id] && (" · "+auditLabel(reports[scope.id]))}</span></button>}
+        <button title="代码审查" aria-pressed={activeView === "review"} onClick={() => toggleTool("review")}><FileDiff size={16}/><span>审查</span>{changeCount || ""}</button>
+      </header>
       <div className="app-body">
+        {rail && <button className="rail-scrim" aria-label="关闭任务栏" onClick={() => setRail(false)}/>}
+        {settingsReady && <TaskWorkspace projectPath={project}
+          queueOpen={queueOpen} onQueue={setQueueOpen}
+          deliveryOpen={deliveryOpen} closeDelivery={() => setDeliveryOpen(false)}
+          onDelivered={() => {
+            for (const folder of new Set([project || "", root])) {
+              for (const file of tabs[folder] || []) void refreshOpenFile(file.path).catch(() => {});
+            }
+          }}
+          onScope={(id, tree) => { setDeliveryOpen(false); setScope({ id, tree }); setContextMenu(null); setSplitMode("none"); setShowOutline(false); }}
+          onDispose={id => {
+            if (id === scope.id) setShowTerminal(false);
+            setTerminals(prev => { const next = { ...prev }; delete next[id]; return next; });
+          }}
+          canRelease={(path, silent) => {
+            if (tabs[path]?.some(f => f.content !== f.saved)) { if (!silent) alert("工作树有未保存修改，请先保存。"); return false; }
+            return true;
+          }} workspaces={workspaces} rail={rail}
+          onWorkspace={handleActivateWorkspace} onOpen={handleOpenProject}
+          onManage={() => { if (window.innerWidth < 840) setRail(false); setShowWorkspacePicker(true); }}
+          onChat={() => selectView("chat")} onRunning={(count, awaiting) => { setRunning(count); setWaiting(awaiting); }} onTitle={setTaskTitle}
+          onSettings={() => toggleTool("settings")} onSearch={() => toggleTool("search")}
+          onReview={() => toggleTool("review")} onCount={setChangeCount}
+          reviewOpen={activeView === "review"} onTimeline={() => toggleTool("timeline")}
+          onCheckpoints={() => toggleTool("checkpoints")}
+          onRefresh={refreshOpenFile}
+          onFile={(path,line) => { selectView("editor"); handleFileSelect(path,line); }}
+          visible={!editing || (dock && !toolsOpen && activeView !== "review")}
+          docked={editing} panelWidth={panelWidth} onResize={startPanelResize}
+        />}
         {/* File Explorer */}
-        {showExplorer && projectPath && (
+        {editing && showExplorer && projectPath && (
           <div className="explorer-panel">
-            <FileExplorer
+            <Suspense fallback={loadingTool}><FileExplorer key={root}
               projectPath={projectPath}
               onFileSelect={handleFileSelect}
               onClose={() => setShowExplorer(false)}
-            />
+            /></Suspense>
           </div>
         )}
 
         {/* Main Editor Area */}
-        <div className="editor-area">
+        <div className="editor-area" style={{ display: editing ? "flex" : "none" }}>
           <div className="editor-header">
             <div className="editor-header-left">
               <button
@@ -728,7 +859,7 @@ function App() {
                   onContextMenu={(e) => handleTabContextMenu(e, file.path)}
                 >
                   <span className="tab-icon">{getFileIcon(file.name)}</span>
-                  <span className="tab-name">{file.name}</span>
+                  <span className="tab-name">{file.name}{file.content !== file.saved && " ●"}</span>
                   <button
                     className="tab-close"
                     onClick={(e) => {
@@ -819,7 +950,8 @@ function App() {
                 </div>
                 <div className="code-view-body">
                   <div className="code-view-editor">
-                    <CodeEditor
+                    <Suspense fallback={loadingTool}><CodeEditor
+                      key={currentFile.path + ":" + (currentFile.revision ?? 0)}
                       content={currentFile.content}
                       filePath={currentFile.path}
                       projectPath={projectPath}
@@ -832,7 +964,7 @@ function App() {
                       onCycleCompletion={handleCycleCompletion}
                       candidateInfo={candidatesCount > 1 ? { index: candidateIndex, total: candidatesCount } : null}
                       keybindings={keybindings}
-                    />
+                    /></Suspense>
                   </div>
                   {splitMode === "horizontal" && splitFile && (() => {
                     const splitCurrent = openFiles.find((f) => f.path === splitFile);
@@ -853,13 +985,14 @@ function App() {
                           </select>
                         </div>
                         <div className="code-view-editor">
-                          <CodeEditor
+                          <Suspense fallback={loadingTool}><CodeEditor
+                            key={splitCurrent.path + ":" + (splitCurrent.revision ?? 0)}
                             content={splitCurrent.content}
                             filePath={splitCurrent.path}
                             projectPath={projectPath}
                             onContentChange={(content) => handleContentChange(splitCurrent.path, content)}
                             keybindings={keybindings}
-                          />
+                          /></Suspense>
                         </div>
                       </div>
                     );
@@ -917,42 +1050,32 @@ function App() {
         {/* Side Panel (Chat / Settings / Search) — kept mounted so the
             width transition animates the open/close; content renders only when open */}
         <div
-          className={`side-panel ${activeView !== "editor" ? "side-panel-open" : ""} ${resizingPanel ? "side-panel-resizing" : ""}`}
-          style={{ width: activeView !== "editor" ? panelWidth : 0 }}
+          className={`side-panel ${toolsOpen ? "side-panel-open" : ""} ${resizingPanel ? "side-panel-resizing" : ""}`}
+          style={{ width: toolsOpen ? panelWidth : 0 }}
         >
-          {activeView !== "editor" && (
+          {toolsOpen && (
             <div className="side-panel-resizer" onMouseDown={startPanelResize} title="Drag to resize" />
           )}
-          {/* Side-panel views stay mounted (visibility toggled via display) so
-              switching views never loses in-flight agent state: messages,
-              todo list, streaming events and running session all persist. */}
-          <div className="side-panel-view" style={{ display: activeView === "chat" ? "flex" : "none" }}>
-            <ChatPanel projectPath={projectPath} />
-          </div>
-          <div className="side-panel-view" style={{ display: activeView === "settings" ? "flex" : "none" }}>
-            <Settings />
-          </div>
-          <div className="side-panel-view" style={{ display: activeView === "cloud" ? "flex" : "none" }}>
+          {toolsOpen && <button className="tool-close" title="关闭工具" onClick={() => selectView(editing ? "editor" : "chat")}><X size={16}/></button>}
+          <ToolView active={activeView === "settings"}>
+            <Settings project={root}/>
+          </ToolView>
+          <ToolView active={activeView === "cloud"}>
             <CloudAgentPanel />
-          </div>
-          {projectPath && (
-            <div className="side-panel-view" style={{ display: activeView === "checkpoints" ? "flex" : "none" }}>
-              <CheckpointPanel projectPath={projectPath} />
-            </div>
-          )}
-          <div className="side-panel-view" style={{ display: activeView === "timeline" ? "flex" : "none" }}>
-            <AgentTimelinePanel />
-          </div>
-          {projectPath && (
-            <div className="side-panel-view" style={{ display: activeView === "search" ? "flex" : "none" }}>
-              <SearchPanel
+          </ToolView>
+          {projectPath && <ToolView active={activeView === "checkpoints"} release>
+              <CheckpointPanel key={scope.id} sessionId={scope.id} projectPath={projectPath} />
+            </ToolView>}
+          <ToolView active={activeView === "timeline"} release>
+            <AgentTimelinePanel sessionId={scope.id} />
+          </ToolView>
+          {projectPath && <ToolView active={activeView === "search"}>
+              <SearchPanel key={root}
                 projectPath={projectPath}
                 onFileSelect={handleSearchSelect}
               />
-            </div>
-          )}
-          {projectPath && (
-            <div className="side-panel-view" style={{ display: activeView === "graph" ? "flex" : "none" }}>
+            </ToolView>}
+          {projectPath && <ToolView active={activeView === "graph"} release>
               <DependencyGraph
                 projectPath={projectPath}
                 onFileSelect={(label) => {
@@ -960,24 +1083,30 @@ function App() {
                   const file = openFiles.find((f) => f.name === label);
                   if (file) {
                     setActiveFile(file.path);
-                    setActiveView("editor");
+                    selectView("editor");
                   }
                 }}
               />
-            </div>
-          )}
-          <div className="side-panel-view" style={{ display: activeView === "memory" ? "flex" : "none" }}>
+            </ToolView>}
+          <ToolView key={JSON.stringify([scope.id,root])} active={activeView === "preview"}>
+            <PreviewPanel project={root} session={scope.id} active={activeView==="preview"}
+              chat={()=>selectView("chat")} openFile={(path,line)=>{
+                setEditing(true);
+                void handleFileSelect(path,line);
+              }}/>
+          </ToolView>
+          <ToolView active={activeView === "memory"}>
             <MemoryPanel />
-          </div>
-          <div className="side-panel-view" style={{ display: activeView === "insights" ? "flex" : "none" }}>
+          </ToolView>
+          <ToolView active={activeView === "insights"}>
             <InsightsPanel />
-          </div>
-          <div className="side-panel-view" style={{ display: activeView === "eval" ? "flex" : "none" }}>
+          </ToolView>
+          <ToolView active={activeView === "eval"}>
             <EvalPanel />
-          </div>
-          <div className="side-panel-view" style={{ display: activeView === "lessons" ? "flex" : "none" }}>
+          </ToolView>
+          <ToolView active={activeView === "lessons"}>
             <FailureLessonsPanel />
-          </div>
+          </ToolView>
         </div>
       </div>
 
@@ -989,7 +1118,10 @@ function App() {
         {showTerminal && (
           <div className="terminal-resizer" onMouseDown={startTerminalResize} title="Drag to resize" />
         )}
-        <TerminalPanel />
+        {Object.entries(terminals).map(([id, path]) =>
+          <div key={id + path} style={{ display: scope.id === id ? "flex" : "none", width: "100%", height: "100%" }}>
+            <Suspense fallback={loadingTool}><TerminalPanel sessionId={id} projectPath={path}/></Suspense>
+          </div>)}
       </div>
 
       {/* Status Bar */}
@@ -1003,44 +1135,44 @@ function App() {
         onToggleTheme={toggleTheme}
         onWorkspaceClick={() => setShowWorkspacePicker((v) => !v)}
         onChatClick={() =>
-          setActiveView(activeView === "chat" ? "editor" : "chat")
+          selectView("chat")
         }
         onSettingsClick={() =>
-          setActiveView(activeView === "settings" ? "editor" : "settings")
+          toggleTool("settings")
         }
         onSearchClick={() =>
-          setActiveView(activeView === "search" ? "editor" : "search")
+          toggleTool("search")
         }
         onCloudClick={() =>
-          setActiveView(activeView === "cloud" ? "editor" : "cloud")
+          toggleTool("cloud")
         }
         onGraphClick={() =>
-          setActiveView(activeView === "graph" ? "editor" : "graph")
+          toggleTool("graph")
         }
         onMemoryClick={() =>
-          setActiveView(activeView === "memory" ? "editor" : "memory")
+          toggleTool("memory")
         }
         onInsightsClick={() =>
-          setActiveView(activeView === "insights" ? "editor" : "insights")
+          toggleTool("insights")
         }
         onCheckpointsClick={() =>
-          setActiveView(activeView === "checkpoints" ? "editor" : "checkpoints")
+          toggleTool("checkpoints")
         }
         onTimelineClick={() =>
-          setActiveView(activeView === "timeline" ? "editor" : "timeline")
+          toggleTool("timeline")
         }
         onEvalClick={() =>
-          setActiveView(activeView === "eval" ? "editor" : "eval")
+          toggleTool("eval")
         }
         onLessonsClick={() =>
-          setActiveView(activeView === "lessons" ? "editor" : "lessons")
+          toggleTool("lessons")
         }
-        onExplorerClick={() => setShowExplorer(!showExplorer)}
+        onExplorerClick={() => { if (!editing) selectView("editor"); setShowExplorer(!editing || !showExplorer); }}
       />
 
       {/* Workspace Picker (anchored above the status bar) */}
       {showWorkspacePicker && (
-        <WorkspacePicker
+        <Suspense fallback={loadingTool}><WorkspacePicker
           workspaces={workspaces}
           active={activeWorkspace}
           onSelect={handleActivateWorkspace}
@@ -1048,7 +1180,7 @@ function App() {
           onRename={handleRenameWorkspace}
           onRemove={handleRemoveWorkspace}
           onClose={() => setShowWorkspacePicker(false)}
-        />
+        /></Suspense>
       )}
 
       {/* Tab Context Menu */}
@@ -1062,7 +1194,7 @@ function App() {
               label: "Close",
               icon: "✕",
               shortcut: "Ctrl+W",
-              action: () => closeTab(contextMenu.filePath),
+              action: () => closeFile(contextMenu.filePath),
             },
             {
               label: "Close Others",

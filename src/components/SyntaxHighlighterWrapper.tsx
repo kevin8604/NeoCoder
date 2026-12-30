@@ -11,13 +11,16 @@ export default function SyntaxHighlighterWrapper({ language, code, customStyle }
   const [style, setStyle] = useState<any>(null);
 
   useEffect(() => {
+    let live = true;
     Promise.all([
-      import("react-syntax-highlighter"),
-      import("react-syntax-highlighter/dist/esm/styles/prism"),
+      import("react-syntax-highlighter/dist/esm/prism-async-light"),
+      import("react-syntax-highlighter/dist/esm/styles/prism/one-dark"),
     ]).then(([hlMod, styleMod]) => {
-      setHighlighter(() => hlMod.Prism);
-      setStyle(styleMod.oneDark);
-    });
+      if (!live) return;
+      setHighlighter(() => hlMod.default);
+      setStyle(styleMod.default);
+    }).catch(() => {});
+    return () => { live = false; };
   }, []);
 
   if (!Highlighter || !style) {

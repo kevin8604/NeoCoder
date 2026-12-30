@@ -2,9 +2,10 @@
 //!
 //! These run against the live app (real `Wry` `AppHandle`), drive the agent
 //! through [`crate::agent::eval::runner`], and return scored results for the
-//! Evals panel. The LLM is never contacted during a run — the agent's
+//! Evals panel. The LLM is never contacted during a mock run — the agent's
 //! `mock_llm_responses` queue short-circuits it.
 
+pub mod live;
 use crate::agent::eval::pack;
 use crate::agent::eval::{EvalFixture, EvalResult, FixtureMeta, load_fixtures, runner, tuner};
 use crate::agent::failure_lessons::FailureLessonsStore;

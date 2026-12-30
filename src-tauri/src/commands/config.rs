@@ -46,3 +46,38 @@ pub async fn get_log_path(app: tauri::AppHandle) -> Result<String, String> {
         .to_string_lossy()
         .to_string())
 }
+
+#[tauri::command]
+pub fn test_agent_permission(
+    sandbox: crate::sandbox::SandboxConfig,
+    project: Option<String>,
+    operation: String,
+    target: String,
+) -> Result<String, String> {
+    let policy = crate::sandbox::SandboxChecker::new(sandbox, None);
+    let root = project.as_deref().filter(|s| !s.is_empty());
+    if target.trim().is_empty() || target.len() > 2048 {
+        return Err("请输入有效的检查目标".into());
+    }
+    let confirm = match operation.as_str() {
+        "read" | "write" => {
+            let write = operation == "write";
+            let path = crate::fs_service::FileService::resolve(root, &target);
+            policy.check_path(&path, root, write)?;
+            if path.exists() {
+                policy.check_file_size(&path)?;
+            }
+            write && policy.requires_path_confirmation(&path, root).is_some()
+        }
+        "command" => {
+            policy.check_command(&target)?;
+            policy.requires_command_confirmation(&target).is_some()
+        }
+        "url" => {
+            policy.check_url(&target)?;
+            false
+        }
+        _ => return Err("未知权限类型".into()),
+    };
+    Ok(if confirm { "需确认" } else { "沙箱允许" }.to_owned())
+}

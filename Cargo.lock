@@ -2543,6 +2543,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "neocoder-headless"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "neocoder-tauri"
 version = "0.1.0"
 dependencies = [
@@ -2558,6 +2569,7 @@ dependencies = [
  "glob",
  "image",
  "log",
+ "neocoder-headless",
  "notify",
  "portable-pty",
  "regex",
@@ -2574,6 +2586,7 @@ dependencies = [
  "tauri-plugin-fs",
  "tauri-plugin-process",
  "tauri-plugin-shell",
+ "tempfile",
  "thiserror 2.0.18",
  "tiktoken-rs",
  "tokio",

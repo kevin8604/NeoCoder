@@ -43,6 +43,7 @@ pub async fn run_one_shot(
     let output = tokio::time::timeout(
         std::time::Duration::from_secs(timeout_secs),
         tokio::process::Command::new(shell)
+            .kill_on_drop(true)
             .arg(flag)
             .arg(command)
             .current_dir(cwd)
@@ -251,6 +252,10 @@ pub struct PtyHandles {
 /// 创建交互式 PTY shell 会话。
 /// 供 run_terminal_session（Agent）与 commands::pty（前端面板）共用。
 pub fn spawn_pty(shell: &str, rows: u16, cols: u16) -> Result<PtyHandles, String> {
+    spawn_pty_in(shell, rows, cols, None)
+}
+
+pub fn spawn_pty_in(shell: &str, rows: u16, cols: u16, cwd: Option<&str>) -> Result<PtyHandles, String> {
     let pty_system = native_pty_system();
     let pair = pty_system
         .openpty(PtySize {
@@ -262,6 +267,7 @@ pub fn spawn_pty(shell: &str, rows: u16, cols: u16) -> Result<PtyHandles, String
         .map_err(|e| format!("Failed to open PTY: {}", e))?;
 
     let mut cmd = CommandBuilder::new(shell);
+    if let Some(path) = cwd { cmd.cwd(path); }
     if cfg!(target_os = "windows") {
         if shell.to_lowercase().ends_with("cmd.exe") || shell == "cmd" {
             cmd.arg("/Q");

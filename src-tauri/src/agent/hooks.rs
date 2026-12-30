@@ -11,6 +11,25 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use tauri::{Emitter, Manager};
 
+/// Extract the path using the same argument schema as the tool executor.
+///
+/// Known file-changing tools never fall back to another key: a missing or
+/// non-string executor key means the executor has no usable path. Unknown
+/// tools retain the legacy `file_path` then `path` lookup for error tracking.
+pub(crate) fn tool_path<'a>(tool_name: &str, args: &'a serde_json::Value) -> Option<&'a str> {
+    let key = match tool_name {
+        "edit" => "file_path",
+        "write_file" | "append_file" | "delete_file" | "create_directory" => "path",
+        _ => {
+            return args
+                .get("file_path")
+                .or_else(|| args.get("path"))
+                .and_then(serde_json::Value::as_str);
+        }
+    };
+    args.get(key).and_then(serde_json::Value::as_str)
+}
+
 // ── Hook result types ──
 
 /// Result of a pre-tool hook. Determines whether the tool should execute.
@@ -47,6 +66,8 @@ pub struct HookContext {
     pub session_id: String,
     pub agent_id: String,
     pub project_path: Option<String>,
+    /// Same sandbox used by tool execution, so confirmation cannot bypass hard checks.
+    pub sandbox: Option<Arc<crate::sandbox::SandboxChecker>>,
     pub cancelled: Arc<AtomicBool>,
     /// File snapshots for undo/rollback: file_path → original_content
     pub file_snapshots: Arc<std::sync::Mutex<HashMap<String, String>>>,
@@ -214,13 +235,18 @@ impl LifecycleHook for SnapshotHook {
             return HookResult::Continue;
         }
 
-        let raw_path = args.get("file_path").and_then(|v| v.as_str());
-        let raw_path = match raw_path {
-            Some(p) => p,
-            None => return HookResult::Continue,
+        let Some(raw_path) = tool_path(tool_name, args) else {
+            return HookResult::Continue;
         };
 
         let resolved = crate::agent::utils::resolve_path(ctx.project_path.as_deref(), raw_path);
+        if let Some(sandbox) = &ctx.sandbox
+            && sandbox
+                .check_path(&resolved, ctx.project_path.as_deref(), true)
+                .is_err()
+        {
+            return HookResult::Continue;
+        }
         let key = resolved.to_string_lossy().to_string();
 
         // Only snapshot on first write per file
@@ -252,15 +278,159 @@ impl LifecycleHook for SnapshotHook {
 
 // ── ConfirmHook ──
 
-/// Requests user confirmation before dangerous operations (delete, terminal commands).
+/// Requests user confirmation for destructive tools and sandbox policy matches.
 pub struct ConfirmHook;
 
+/// Removes a pending confirmation on every exit path, including cancellation.
+struct ConfirmWaiterGuard {
+    awaiters: crate::agent::ConfirmAwaiters,
+    confirm_id: String,
+}
+
+impl Drop for ConfirmWaiterGuard {
+    fn drop(&mut self) {
+        let mut map = self
+            .awaiters
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        map.remove(&self.confirm_id);
+    }
+}
+
 impl ConfirmHook {
-    fn needs_confirmation(tool_name: &str) -> bool {
-        matches!(
-            tool_name,
-            "delete_file" | "delete_directory" | "run_terminal_command" | "debug_run"
-        )
+    pub(crate) fn confirmation_reason(
+        tool_name: &str,
+        args: &serde_json::Value,
+        sandbox: Option<&crate::sandbox::SandboxChecker>,
+        project_path: Option<&str>,
+    ) -> Option<String> {
+        if matches!(tool_name, "delete_file" | "delete_directory") {
+            let raw = args["path"]
+                .as_str()
+                .filter(|path| !path.trim().is_empty())?;
+            let path = crate::agent::utils::resolve_path(project_path, raw);
+            let checked = match sandbox {
+                Some(sandbox) => match sandbox.check_path(&path, project_path, true) {
+                    Ok(checked) => checked,
+                    Err(_) => return None,
+                },
+                None => path.clone(),
+            };
+            if crate::agent::tools::is_project_root_target(&path, &checked, project_path) {
+                return None;
+            }
+            return Some(Self::build_description(tool_name, args));
+        }
+        if tool_name == "debug_run" {
+            if let Some(sandbox) = sandbox
+                && let Some((path, is_write)) = args["program"].as_str().map(|program| {
+                    (
+                        crate::agent::utils::resolve_path(
+                            Some(project_path.unwrap_or(".")),
+                            program,
+                        ),
+                        false,
+                    )
+                })
+                && sandbox.check_path(&path, project_path, is_write).is_err()
+            {
+                return None;
+            }
+            return Some(Self::build_description(tool_name, args));
+        }
+        if let Some(sandbox) = sandbox {
+            if matches!(tool_name, "run_terminal_command" | "run_terminal_session") {
+                let command = args["command"].as_str().unwrap_or("");
+                if let Some(reason) = sandbox.requires_command_confirmation(command) {
+                    return Some(format!("Execute command: {command}\n{reason}"));
+                }
+            }
+            if matches!(
+                tool_name,
+                "write_file"
+                    | "edit"
+                    | "append_file"
+                    | "delete_file"
+                    | "delete_directory"
+                    | "create_directory"
+            ) && let Some(raw) = tool_path(tool_name, args)
+            {
+                let path = crate::agent::utils::resolve_path(project_path, raw);
+                if let Some(reason) = sandbox.requires_path_confirmation(&path, project_path) {
+                    return Some(format!("{}: {}\n{}", tool_name, path.display(), reason));
+                }
+            }
+        }
+        None
+    }
+
+    async fn await_confirmation(
+        tool_name: &str,
+        description: String,
+        ctx: &HookContext,
+        awaiters: crate::agent::ConfirmAwaiters,
+        timeout: std::time::Duration,
+        emit: impl FnOnce(crate::chat::ChatEvent) -> Result<(), tauri::Error> + Send,
+    ) -> HookResult {
+        let confirm_id = uuid::Uuid::new_v4().to_string();
+        let event = crate::chat::ChatEvent::ConfirmRequest {
+            session_id: ctx.session_id.clone(),
+            agent_id: Some(ctx.agent_id.clone()),
+            confirm_id: confirm_id.clone(),
+            tool_name: tool_name.to_string(),
+            description,
+        };
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        {
+            let mut map = match awaiters.lock() {
+                Ok(m) => m,
+                Err(e) => {
+                    log::warn!("[ConfirmHook] Failed to acquire confirm lock: {}", e);
+                    return HookResult::Deny(format!(
+                        "[CONFIRM_UNAVAILABLE] Operation '{}' requires user confirmation, but the confirmation system is unavailable.",
+                        tool_name
+                    ));
+                }
+            };
+            map.insert(confirm_id.clone(), sender);
+        }
+        let _waiter_guard = ConfirmWaiterGuard {
+            awaiters: awaiters.clone(),
+            confirm_id: confirm_id.clone(),
+        };
+        if let Err(error) = emit(event) {
+            log::warn!(
+                "[ConfirmHook] Failed to emit confirmation request: {}",
+                error
+            );
+            return HookResult::Deny(format!(
+                "[CONFIRM_UNAVAILABLE] Operation '{}' requires user confirmation, but the request could not be delivered.",
+                tool_name
+            ));
+        }
+
+        match tokio::time::timeout(timeout, receiver).await {
+            Ok(Ok(allowed)) => {
+                if allowed {
+                    HookResult::Continue
+                } else {
+                    HookResult::Deny(format!(
+                        "[USER_DENIED] Operation '{}' was denied by the user. Please skip this action and continue with an alternative approach if possible.",
+                        tool_name
+                    ))
+                }
+            }
+            _ => {
+                log::warn!(
+                    "[ConfirmHook] Confirmation timed out — denying: {}",
+                    tool_name
+                );
+                HookResult::Deny(format!(
+                    "[USER_DENIED] Operation '{}' was denied by the user (timeout). Please skip this action.",
+                    tool_name
+                ))
+            }
+        }
     }
 
     fn build_description(tool_name: &str, args: &serde_json::Value) -> String {
@@ -298,21 +468,27 @@ impl LifecycleHook for ConfirmHook {
         args: &serde_json::Value,
         ctx: &HookContext,
     ) -> HookResult {
-        if !Self::needs_confirmation(tool_name) {
+        let Some(description) = Self::confirmation_reason(
+            tool_name,
+            args,
+            ctx.sandbox.as_deref(),
+            ctx.project_path.as_deref(),
+        ) else {
             return HookResult::Continue;
-        }
+        };
 
-        let description = Self::build_description(tool_name, args);
-
-        // AppHandle required for confirm flow; if absent (e.g. in tests), allow
+        // AppHandle required for confirm flow; fail closed when it is unavailable.
         let app = match ctx.app.as_ref() {
             Some(a) => a,
             None => {
                 log::warn!(
-                    "[ConfirmHook] No AppHandle available — allowing: {}",
+                    "[ConfirmHook] No AppHandle available — denying: {}",
                     tool_name
                 );
-                return HookResult::Continue;
+                return HookResult::Deny(format!(
+                    "[CONFIRM_UNAVAILABLE] Operation '{}' requires user confirmation, but no AppHandle is available.",
+                    tool_name
+                ));
             }
         };
 
@@ -320,66 +496,26 @@ impl LifecycleHook for ConfirmHook {
         let awaiters = match app.try_state::<crate::agent::ConfirmAwaiters>() {
             Some(state) => state.inner().clone(),
             None => {
-                // No confirm system available (dev fallback) — allow
                 log::warn!(
-                    "[ConfirmHook] ConfirmAwaiters not available — allowing: {}",
+                    "[ConfirmHook] ConfirmAwaiters not available — denying: {}",
                     tool_name
                 );
-                return HookResult::Continue;
+                return HookResult::Deny(format!(
+                    "[CONFIRM_UNAVAILABLE] Operation '{}' requires user confirmation, but the confirmation system is unavailable.",
+                    tool_name
+                ));
             }
         };
 
-        let confirm_id = uuid::Uuid::new_v4().to_string();
-
-        // Emit confirm request event
-        let _ = app.emit(
-            "chat-event",
-            crate::chat::ChatEvent::ConfirmRequest {
-                session_id: ctx.session_id.clone(),
-                agent_id: Some(ctx.agent_id.clone()),
-                confirm_id: confirm_id.clone(),
-                tool_name: tool_name.to_string(),
-                description: description.clone(),
-            },
-        );
-
-        let (sender, receiver) = tokio::sync::oneshot::channel();
-        {
-            let mut map = match awaiters.lock() {
-                Ok(m) => m,
-                Err(e) => {
-                    log::warn!("[ConfirmHook] Failed to acquire confirm lock: {}", e);
-                    return HookResult::Continue;
-                }
-            };
-            map.insert(confirm_id, sender);
-        }
-
-        // Wait for user response, timeout 60s → auto-deny
-        match tokio::time::timeout(std::time::Duration::from_secs(60), receiver).await {
-            Ok(Ok(allowed)) => {
-                if allowed {
-                    HookResult::Continue
-                } else {
-                    let deny_msg = format!(
-                        "[USER_DENIED] Operation '{}' was denied by the user. Please skip this action and continue with an alternative approach if possible.",
-                        tool_name
-                    );
-                    HookResult::Deny(deny_msg)
-                }
-            }
-            _ => {
-                log::warn!(
-                    "[ConfirmHook] Confirmation timed out — denying: {}",
-                    tool_name
-                );
-                let deny_msg = format!(
-                    "[USER_DENIED] Operation '{}' was denied by the user (timeout). Please skip this action.",
-                    tool_name
-                );
-                HookResult::Deny(deny_msg)
-            }
-        }
+        Self::await_confirmation(
+            tool_name,
+            description,
+            ctx,
+            awaiters,
+            std::time::Duration::from_secs(60),
+            |event| app.emit("chat-event", event),
+        )
+        .await
     }
 }
 
@@ -404,7 +540,7 @@ impl LifecycleHook for AutoDiagnoseHook {
         let mut modified_files: Vec<String> = Vec::new();
         for tc in tool_calls {
             if matches!(tc.name.as_str(), "write_file" | "edit" | "append_file")
-                && let Some(raw_path) = tc.arguments.get("file_path").and_then(|v| v.as_str())
+                && let Some(raw_path) = tool_path(&tc.name, &tc.arguments)
             {
                 let resolved =
                     crate::agent::utils::resolve_path(ctx.project_path.as_deref(), raw_path);
@@ -857,10 +993,8 @@ impl ErrorPatternHook {
             || r.contains("cannot find")
     }
 
-    fn extract_file_path(args: &serde_json::Value) -> Option<String> {
-        args.get("file_path")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string())
+    fn extract_file_path(tool_name: &str, args: &serde_json::Value) -> Option<String> {
+        tool_path(tool_name, args).map(|s| s.to_string())
     }
 }
 
@@ -883,7 +1017,7 @@ impl LifecycleHook for ErrorPatternHook {
         result: &str,
         _ctx: &HookContext,
     ) -> PostHookResult {
-        let file_path = match Self::extract_file_path(args) {
+        let file_path = match Self::extract_file_path(tool_name, args) {
             Some(p) => p,
             None => return PostHookResult::default(),
         };
@@ -1041,7 +1175,7 @@ impl LifecycleHook for AutoRollbackHook {
             if !is_error {
                 return PostHookResult::default();
             }
-            let Some(raw) = args.get("file_path").and_then(|v| v.as_str()) else {
+            let Some(raw) = tool_path(tool_name, args) else {
                 return PostHookResult::default();
             };
             let resolved = crate::agent::utils::resolve_path(ctx.project_path.as_deref(), raw)
@@ -1550,10 +1684,9 @@ impl LifecycleHook for FileChangeTrackerHook {
             return PostHookResult::default();
         }
 
-        let file_path = args
-            .get("file_path")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default();
+        let Some(file_path) = tool_path(tool_name, args) else {
+            return PostHookResult::default();
+        };
 
         let success = !ErrorPatternHook::is_error_result(result);
 
@@ -1603,6 +1736,7 @@ pub fn build_default_hooks(
     file_snapshots: Arc<std::sync::Mutex<HashMap<String, String>>>,
     file_snapshot_store: Option<crate::commands::chat::FileSnapshotStore>,
     config_dir: Option<std::path::PathBuf>,
+    sandbox: Option<Arc<crate::sandbox::SandboxChecker>>,
 ) -> (HookManager, HookContext) {
     let mut manager = HookManager::new();
 
@@ -1623,13 +1757,16 @@ pub fn build_default_hooks(
     manager.register(FileChangeTrackerHook);
 
     // Post-tool-batch hooks
-    manager.register(AutoDiagnoseHook);
+    if !sandbox.as_ref().is_some_and(|s| s.restricted()) {
+        manager.register(AutoDiagnoseHook);
+    }
 
     let ctx = HookContext {
         app: Some(app),
         session_id,
         agent_id,
         project_path,
+        sandbox,
         cancelled,
         file_snapshots,
         file_snapshot_store,
@@ -1706,16 +1843,890 @@ mod tests {
     }
 
     fn make_test_ctx() -> HookContext {
-        // App handle is None in tests — hooks that need it will fall back gracefullyly
+        // App handle is None in tests — confirmation-dependent tools must fail closed.
         HookContext {
             app: None,
             session_id: "test-session".into(),
             agent_id: "test-agent".into(),
             project_path: None,
+            sandbox: None,
             cancelled: Arc::new(AtomicBool::new(false)),
             file_snapshots: Arc::new(std::sync::Mutex::new(HashMap::new())),
             file_snapshot_store: None,
         }
+    }
+
+    fn sandbox_with_permissions(
+        permissions: crate::sandbox::PermissionRules,
+    ) -> crate::sandbox::SandboxChecker {
+        crate::sandbox::SandboxChecker::new(
+            crate::sandbox::SandboxConfig {
+                permissions,
+                ..Default::default()
+            },
+            None,
+        )
+    }
+
+    #[tokio::test]
+    async fn confirmation_accepts_response_during_emit() {
+        let ctx = make_test_ctx();
+        let awaiters: crate::agent::ConfirmAwaiters =
+            Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let callback_awaiters = awaiters.clone();
+
+        let result = ConfirmHook::await_confirmation(
+            "delete_file",
+            "Delete file: a.txt".into(),
+            &ctx,
+            awaiters.clone(),
+            std::time::Duration::from_secs(60),
+            |event| {
+                let crate::chat::ChatEvent::ConfirmRequest { confirm_id, .. } = event else {
+                    panic!("expected a confirmation request");
+                };
+                let sender = callback_awaiters
+                    .lock()
+                    .unwrap()
+                    .remove(&confirm_id)
+                    .expect("sender must be registered before emit");
+                sender.send(true).unwrap();
+                Ok(())
+            },
+        )
+        .await;
+
+        assert!(matches!(result, HookResult::Continue));
+        assert!(awaiters.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn confirmation_removes_waiter_when_emit_fails() {
+        let ctx = make_test_ctx();
+        let awaiters: crate::agent::ConfirmAwaiters =
+            Arc::new(std::sync::Mutex::new(HashMap::new()));
+
+        let result = ConfirmHook::await_confirmation(
+            "delete_file",
+            "Delete file: a.txt".into(),
+            &ctx,
+            awaiters.clone(),
+            std::time::Duration::from_secs(60),
+            |_| Err(tauri::Error::Io(std::io::Error::other("emit failed"))),
+        )
+        .await;
+
+        assert!(matches!(result, HookResult::Deny(_)));
+        assert!(awaiters.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn confirmation_removes_waiter_after_timeout() {
+        let ctx = make_test_ctx();
+        let awaiters: crate::agent::ConfirmAwaiters =
+            Arc::new(std::sync::Mutex::new(HashMap::new()));
+
+        let result = ConfirmHook::await_confirmation(
+            "delete_file",
+            "Delete file: a.txt".into(),
+            &ctx,
+            awaiters.clone(),
+            std::time::Duration::from_millis(1),
+            |_| Ok(()),
+        )
+        .await;
+
+        assert!(matches!(result, HookResult::Deny(_)));
+        assert!(awaiters.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn confirmation_removes_waiter_after_receiver_closes() {
+        let ctx = make_test_ctx();
+        let awaiters: crate::agent::ConfirmAwaiters =
+            Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let callback_awaiters = awaiters.clone();
+
+        let result = ConfirmHook::await_confirmation(
+            "delete_file",
+            "Delete file: a.txt".into(),
+            &ctx,
+            awaiters.clone(),
+            std::time::Duration::from_secs(60),
+            |event| {
+                let crate::chat::ChatEvent::ConfirmRequest { confirm_id, .. } = event else {
+                    panic!("expected a confirmation request");
+                };
+                let sender = callback_awaiters
+                    .lock()
+                    .unwrap()
+                    .remove(&confirm_id)
+                    .expect("sender must be registered before emit");
+                drop(sender);
+                Ok(())
+            },
+        )
+        .await;
+
+        assert!(matches!(result, HookResult::Deny(_)));
+        assert!(awaiters.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn confirmation_removes_waiter_when_future_is_cancelled() {
+        let ctx = make_test_ctx();
+        let awaiters: crate::agent::ConfirmAwaiters =
+            Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let mut future = Box::pin(ConfirmHook::await_confirmation(
+            "delete_file",
+            "Delete file: a.txt".into(),
+            &ctx,
+            awaiters.clone(),
+            std::time::Duration::from_secs(60),
+            |_| Ok(()),
+        ));
+
+        assert!(futures_util::poll!(future.as_mut()).is_pending());
+        assert_eq!(awaiters.lock().unwrap().len(), 1);
+        drop(future);
+        assert!(awaiters.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn confirmation_waiter_guard_cleans_up_after_lock_poisoning() {
+        let awaiters: crate::agent::ConfirmAwaiters =
+            Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let (sender, _receiver) = tokio::sync::oneshot::channel();
+        awaiters
+            .lock()
+            .unwrap()
+            .insert("poisoned-confirm".into(), sender);
+        let poison_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _map = awaiters.lock().unwrap();
+            panic!("intentionally poison the confirmation lock");
+        }));
+        assert!(poison_result.is_err());
+
+        {
+            let _guard = ConfirmWaiterGuard {
+                awaiters: awaiters.clone(),
+                confirm_id: "poisoned-confirm".into(),
+            };
+        }
+
+        let map = awaiters.lock().unwrap_or_else(|error| error.into_inner());
+        assert!(
+            map.is_empty(),
+            "guard must remove its waiter even after the lock is poisoned"
+        );
+    }
+
+    #[test]
+    fn tool_path_uses_edit_executor_schema() {
+        let args = serde_json::json!({"path": "safe", "file_path": "blocked"});
+        assert_eq!(tool_path("edit", &args), Some("blocked"));
+        assert_eq!(
+            tool_path("edit", &serde_json::json!({"path": "safe"})),
+            None
+        );
+        assert_eq!(
+            tool_path(
+                "edit",
+                &serde_json::json!({"path": "safe", "file_path": 42})
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn tool_path_uses_path_executor_schema_without_fallback() {
+        let dual_key_args = serde_json::json!({
+            "file_path": "safe",
+            "path": "confirm-target"
+        });
+        for tool_name in [
+            "write_file",
+            "append_file",
+            "delete_file",
+            "create_directory",
+        ] {
+            assert_eq!(
+                tool_path(tool_name, &dual_key_args),
+                Some("confirm-target"),
+                "{tool_name} must use its executor's path argument"
+            );
+            assert_eq!(
+                tool_path(tool_name, &serde_json::json!({"file_path": "safe"})),
+                None,
+                "{tool_name} must not fall back to file_path when path is missing"
+            );
+            assert_eq!(
+                tool_path(
+                    tool_name,
+                    &serde_json::json!({"file_path": "safe", "path": 42})
+                ),
+                None,
+                "{tool_name} must not fall back to file_path when path is not a string"
+            );
+        }
+    }
+
+    #[test]
+    fn tool_path_preserves_unknown_tool_fallback() {
+        assert_eq!(
+            tool_path(
+                "read_file",
+                &serde_json::json!({"file_path": "a.rs", "path": "b.rs"})
+            ),
+            Some("a.rs")
+        );
+        assert_eq!(
+            tool_path("read_file", &serde_json::json!({"path": "b.rs"})),
+            Some("b.rs")
+        );
+        assert_eq!(tool_path("read_file", &serde_json::json!({})), None);
+    }
+
+    #[tokio::test]
+    async fn snapshot_hook_captures_write_file_path_argument() {
+        let dir = std::env::temp_dir().join(format!("neocoder-snapshot-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("note.txt");
+        std::fs::write(&file, "before").unwrap();
+
+        let mut ctx = make_test_ctx();
+        ctx.project_path = Some(dir.to_string_lossy().into_owned());
+        let args = serde_json::json!({"path": "note.txt", "contents": "after"});
+        let result = SnapshotHook.pre_tool("write_file", &args, &ctx).await;
+        assert!(matches!(result, HookResult::Continue));
+
+        let key = crate::agent::utils::resolve_path(Some(&dir.to_string_lossy()), "note.txt")
+            .to_string_lossy()
+            .to_string();
+        assert_eq!(
+            ctx.file_snapshots
+                .lock()
+                .unwrap()
+                .get(&key)
+                .map(String::as_str),
+            Some("before")
+        );
+        std::fs::remove_file(file).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn snapshot_hook_uses_executor_path_for_dual_key_write_file() {
+        let dir =
+            std::env::temp_dir().join(format!("neocoder-snapshot-dual-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("safe.txt"), "safe original").unwrap();
+        std::fs::write(dir.join("confirm-target.txt"), "target original").unwrap();
+
+        let mut ctx = make_test_ctx();
+        ctx.project_path = Some(dir.to_string_lossy().into_owned());
+        let args = serde_json::json!({
+            "file_path": "safe.txt",
+            "path": "confirm-target.txt",
+            "contents": "after"
+        });
+        let result = SnapshotHook.pre_tool("write_file", &args, &ctx).await;
+        assert!(matches!(result, HookResult::Continue));
+
+        let snapshots = ctx.file_snapshots.lock().unwrap();
+        let target_key =
+            crate::agent::utils::resolve_path(Some(&dir.to_string_lossy()), "confirm-target.txt")
+                .to_string_lossy()
+                .to_string();
+        let safe_key = crate::agent::utils::resolve_path(Some(&dir.to_string_lossy()), "safe.txt")
+            .to_string_lossy()
+            .to_string();
+        assert_eq!(
+            snapshots.get(&target_key).map(String::as_str),
+            Some("target original"),
+            "snapshot must capture the file the executor will overwrite"
+        );
+        assert!(
+            !snapshots.contains_key(&safe_key),
+            "the non-schema file_path must not be snapshotted"
+        );
+        drop(snapshots);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn snapshot_hook_ignores_file_path_when_write_file_path_is_missing() {
+        let dir = std::env::temp_dir().join(format!(
+            "neocoder-snapshot-missing-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("safe.txt"), "safe original").unwrap();
+
+        let mut ctx = make_test_ctx();
+        ctx.project_path = Some(dir.to_string_lossy().into_owned());
+        let args = serde_json::json!({"file_path": "safe.txt", "contents": "after"});
+        let result = SnapshotHook.pre_tool("write_file", &args, &ctx).await;
+        assert!(matches!(result, HookResult::Continue));
+        assert!(
+            ctx.file_snapshots.lock().unwrap().is_empty(),
+            "write_file without its executor's path argument must not snapshot file_path"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn snapshot_hook_skips_hard_denied_paths_before_reading() {
+        let root =
+            std::env::temp_dir().join(format!("neocoder-snapshot-denied-{}", uuid::Uuid::new_v4()));
+        let project = root.join("project");
+        let blocked = project.join("blocked");
+        let outside_file = root.join("outside-secret.txt");
+        let blocked_file = blocked.join("blocked-secret.txt");
+        std::fs::create_dir_all(&blocked).unwrap();
+        std::fs::write(&outside_file, "unique-outside-secret-7f3a").unwrap();
+        std::fs::write(&blocked_file, "unique-blocked-secret-91bc").unwrap();
+
+        let checker = crate::sandbox::SandboxChecker::new(
+            crate::sandbox::SandboxConfig {
+                blocked_paths: vec![blocked.to_string_lossy().into_owned()],
+                ..Default::default()
+            },
+            None,
+        );
+        let snapshot_store: crate::commands::chat::FileSnapshotStore =
+            Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let mut ctx = make_test_ctx();
+        ctx.project_path = Some(project.to_string_lossy().into_owned());
+        ctx.sandbox = Some(Arc::new(checker));
+        ctx.file_snapshot_store = Some(snapshot_store.clone());
+
+        let cases = [
+            (
+                "write_file",
+                serde_json::json!({
+                    "path": outside_file.to_string_lossy(),
+                    "contents": "after"
+                }),
+                outside_file.clone(),
+                "path",
+            ),
+            (
+                "edit",
+                serde_json::json!({
+                    "file_path": blocked_file.to_string_lossy(),
+                    "old_string": "secret",
+                    "new_string": "after"
+                }),
+                blocked_file.clone(),
+                "file_path",
+            ),
+            (
+                "append_file",
+                serde_json::json!({
+                    "path": outside_file.to_string_lossy(),
+                    "content": "after"
+                }),
+                outside_file.clone(),
+                "path",
+            ),
+            (
+                "delete_file",
+                serde_json::json!({"path": blocked_file.to_string_lossy()}),
+                blocked_file.clone(),
+                "path",
+            ),
+        ];
+
+        for (tool_name, args, target, path_key) in cases {
+            let result = SnapshotHook.pre_tool(tool_name, &args, &ctx).await;
+            assert!(matches!(result, HookResult::Continue));
+            let key = crate::agent::utils::resolve_path(
+                ctx.project_path.as_deref(),
+                args[path_key].as_str().unwrap(),
+            )
+            .to_string_lossy()
+            .to_string();
+            assert!(
+                !ctx.file_snapshots.lock().unwrap().contains_key(&key),
+                "{tool_name} must not snapshot hard-denied target {key}"
+            );
+            let store = snapshot_store.lock().unwrap();
+            assert!(
+                store
+                    .get(&ctx.session_id)
+                    .and_then(|session| session.get(&key))
+                    .is_none(),
+                "{tool_name} must not persist a snapshot for hard-denied target {key}"
+            );
+            assert!(target.exists(), "{tool_name} must not alter its target");
+        }
+
+        assert!(ctx.file_snapshots.lock().unwrap().is_empty());
+        assert!(snapshot_store.lock().unwrap().is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn confirm_hook_fails_closed_without_app_handle() {
+        let ctx = make_test_ctx();
+        for (tool_name, args) in [
+            ("delete_file", serde_json::json!({"path": "a.txt"})),
+            ("delete_directory", serde_json::json!({"path": "tmp"})),
+            ("debug_run", serde_json::json!({"program": "app"})),
+        ] {
+            let result = ConfirmHook.pre_tool(tool_name, &args, &ctx).await;
+            assert!(
+                matches!(result, HookResult::Deny(_)),
+                "{tool_name} must be denied when confirmation is unavailable"
+            );
+        }
+    }
+
+    #[test]
+    fn confirmation_reason_resolves_relative_paths_for_path_tools() {
+        let project =
+            std::env::temp_dir().join(format!("neocoder-confirm-project-{}", uuid::Uuid::new_v4()));
+        let guarded = project.join("guarded");
+        std::fs::create_dir_all(&guarded).unwrap();
+        let checker = sandbox_with_permissions(crate::sandbox::PermissionRules {
+            confirm_write_paths: vec![guarded.to_string_lossy().into_owned()],
+            ..Default::default()
+        });
+        let project_path = project.to_str().unwrap();
+
+        for (tool_name, args) in [
+            ("write_file", serde_json::json!({"path": "guarded/a.txt"})),
+            ("edit", serde_json::json!({"file_path": "guarded/a.txt"})),
+            ("append_file", serde_json::json!({"path": "guarded/a.txt"})),
+            (
+                "create_directory",
+                serde_json::json!({"path": "guarded/new"}),
+            ),
+        ] {
+            let reason = ConfirmHook::confirmation_reason(
+                tool_name,
+                &args,
+                Some(&checker),
+                Some(project_path),
+            )
+            .unwrap_or_else(|| panic!("{tool_name} should require confirmation"));
+            assert!(reason.contains(tool_name));
+            assert!(reason.contains("requires user confirmation"));
+        }
+
+        let read_args = serde_json::json!({"path": "guarded/a.txt"});
+        assert!(
+            ConfirmHook::confirmation_reason(
+                "read_file",
+                &read_args,
+                Some(&checker),
+                Some(project_path),
+            )
+            .is_none()
+        );
+        std::fs::remove_dir_all(project).unwrap();
+    }
+
+    #[test]
+    fn confirmation_reason_uses_executor_path_for_dual_key_write_file() {
+        let project =
+            std::env::temp_dir().join(format!("neocoder-confirm-dual-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join("safe.txt"), "safe").unwrap();
+        std::fs::write(project.join("confirm-target.txt"), "target").unwrap();
+        let checker = sandbox_with_permissions(crate::sandbox::PermissionRules {
+            confirm_write_paths: vec![
+                project
+                    .join("confirm-target.txt")
+                    .to_string_lossy()
+                    .into_owned(),
+            ],
+            ..Default::default()
+        });
+        let args = serde_json::json!({
+            "file_path": "safe.txt",
+            "path": "confirm-target.txt",
+            "contents": "after"
+        });
+
+        let reason =
+            ConfirmHook::confirmation_reason("write_file", &args, Some(&checker), project.to_str())
+                .unwrap_or_else(|| {
+                    panic!("write_file must request confirmation for its executor's path")
+                });
+        assert!(reason.contains("write_file"));
+        assert!(reason.contains("confirm-target.txt"));
+        assert!(reason.contains("requires user confirmation"));
+        assert!(!reason.contains("safe.txt"));
+        std::fs::remove_dir_all(project).unwrap();
+    }
+
+    #[test]
+    fn confirmation_reason_ignores_hard_denied_path() {
+        let project =
+            std::env::temp_dir().join(format!("neocoder-confirm-hard-{}", uuid::Uuid::new_v4()));
+        let outside =
+            std::env::temp_dir().join(format!("neocoder-confirm-outside-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let checker = sandbox_with_permissions(crate::sandbox::PermissionRules {
+            confirm_write_paths: vec![outside.to_string_lossy().into_owned()],
+            ..Default::default()
+        });
+
+        let reason = ConfirmHook::confirmation_reason(
+            "write_file",
+            &serde_json::json!({"path": outside.join("a.txt").to_string_lossy()}),
+            Some(&checker),
+            project.to_str(),
+        );
+        assert!(reason.is_none());
+        std::fs::remove_dir_all(project).unwrap();
+        std::fs::remove_dir_all(outside).unwrap();
+    }
+
+    #[test]
+    fn confirmation_reason_uses_command_policy_for_both_terminal_tools() {
+        let checker = sandbox_with_permissions(crate::sandbox::PermissionRules {
+            confirm_commands: vec!["npm publish".into()],
+            ..Default::default()
+        });
+
+        for tool_name in ["run_terminal_command", "run_terminal_session"] {
+            let args = serde_json::json!({"command": "cargo check"});
+            assert!(
+                ConfirmHook::confirmation_reason(tool_name, &args, Some(&checker), None).is_none()
+            );
+            let args = serde_json::json!({"command": "npm publish"});
+            let reason = ConfirmHook::confirmation_reason(tool_name, &args, Some(&checker), None)
+                .unwrap_or_else(|| panic!("{tool_name} should require confirmation"));
+            assert!(reason.contains("Execute command: npm publish"));
+            assert!(reason.contains("confirm pattern"));
+        }
+    }
+
+    #[test]
+    fn confirmation_reason_ignores_hard_denied_command() {
+        let checker = crate::sandbox::SandboxChecker::new(
+            crate::sandbox::SandboxConfig {
+                blocked_commands: vec!["npm publish".into()],
+                permissions: crate::sandbox::PermissionRules {
+                    confirm_commands: vec!["npm publish".into()],
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            None,
+        );
+        assert!(
+            ConfirmHook::confirmation_reason(
+                "run_terminal_command",
+                &serde_json::json!({"command": "npm publish"}),
+                Some(&checker),
+                None,
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn confirmation_reason_always_includes_destructive_tools() {
+        for (tool_name, args) in [
+            ("delete_file", serde_json::json!({"path": "a.txt"})),
+            ("delete_directory", serde_json::json!({"path": "tmp"})),
+            ("debug_run", serde_json::json!({"program": "app"})),
+        ] {
+            assert!(
+                ConfirmHook::confirmation_reason(tool_name, &args, None, None).is_some(),
+                "{tool_name} should always require confirmation"
+            );
+        }
+    }
+
+    #[test]
+    fn confirmation_reason_skips_missing_or_blank_delete_paths() {
+        let project =
+            std::env::temp_dir().join(format!("neocoder-confirm-blank-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&project).unwrap();
+        let checker = sandbox_with_permissions(crate::sandbox::PermissionRules::default());
+
+        for tool_name in ["delete_file", "delete_directory"] {
+            for args in [
+                serde_json::json!({}),
+                serde_json::json!({"path": ""}),
+                serde_json::json!({"path": "   "}),
+                serde_json::json!({"path": 42}),
+                serde_json::json!({"path": null}),
+                serde_json::json!({"path": true}),
+                serde_json::json!({"path": []}),
+                serde_json::json!({"path": {}}),
+            ] {
+                for sandbox in [None, Some(&checker)] {
+                    assert!(
+                        ConfirmHook::confirmation_reason(
+                            tool_name,
+                            &args,
+                            sandbox,
+                            project.to_str(),
+                        )
+                        .is_none(),
+                        "{tool_name} must defer invalid args {args} to the executor"
+                    );
+                }
+            }
+        }
+        std::fs::remove_dir_all(project).unwrap();
+    }
+
+    #[test]
+    fn confirmation_reason_suppresses_project_root_aliases_for_delete_tools() {
+        let project = std::env::temp_dir().join(format!(
+            "neocoder-confirm-root-alias-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(project.join("sub")).unwrap();
+        std::fs::write(project.join("sentinel.txt"), "keep").unwrap();
+        let strict =
+            crate::sandbox::SandboxChecker::new(crate::sandbox::SandboxConfig::default(), None);
+        let disabled = crate::sandbox::SandboxChecker::new(
+            crate::sandbox::SandboxConfig {
+                mode: crate::sandbox::SandboxMode::Disabled,
+                ..Default::default()
+            },
+            None,
+        );
+        let sandboxes = [None, Some(&strict), Some(&disabled)];
+        let aliases = [
+            serde_json::json!("."),
+            serde_json::json!(project.to_string_lossy()),
+            serde_json::json!("sub/.."),
+        ];
+
+        for tool_name in ["delete_file", "delete_directory"] {
+            for sandbox in sandboxes {
+                for alias in &aliases {
+                    assert!(
+                        ConfirmHook::confirmation_reason(
+                            tool_name,
+                            &serde_json::json!({"path": alias}),
+                            sandbox,
+                            project.to_str(),
+                        )
+                        .is_none(),
+                        "{tool_name} must defer project-root alias {alias} to the executor"
+                    );
+                }
+                assert!(
+                    ConfirmHook::confirmation_reason(
+                        tool_name,
+                        &serde_json::json!({"path": "sub/child"}),
+                        sandbox,
+                        project.to_str(),
+                    )
+                    .is_some(),
+                    "{tool_name} must still confirm an ordinary descendant"
+                );
+            }
+        }
+        assert!(project.join("sentinel.txt").exists());
+        std::fs::remove_dir_all(project).unwrap();
+    }
+
+    #[test]
+    fn confirmation_reason_defers_hard_denied_destructive_tools() {
+        let project = std::env::temp_dir().join(format!(
+            "neocoder-confirm-destructive-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let outside =
+            std::env::temp_dir().join(format!("neocoder-confirm-outside-{}", uuid::Uuid::new_v4()));
+        let blocked = project.join("blocked");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(&blocked).unwrap();
+        std::fs::write(blocked.join("app.exe"), b"program").unwrap();
+        let checker = crate::sandbox::SandboxChecker::new(
+            crate::sandbox::SandboxConfig {
+                blocked_paths: vec![blocked.to_string_lossy().into_owned()],
+                ..Default::default()
+            },
+            None,
+        );
+        let project_path = project.to_str().unwrap();
+
+        for (tool_name, args) in [
+            ("delete_file", serde_json::json!({"path": "blocked/a.txt"})),
+            ("delete_directory", serde_json::json!({"path": "blocked"})),
+            (
+                "delete_file",
+                serde_json::json!({"path": outside.join("a.txt").to_string_lossy()}),
+            ),
+            (
+                "delete_directory",
+                serde_json::json!({"path": outside.to_string_lossy()}),
+            ),
+            (
+                "debug_run",
+                serde_json::json!({"program": "blocked/app.exe"}),
+            ),
+        ] {
+            assert!(
+                ConfirmHook::confirmation_reason(
+                    tool_name,
+                    &args,
+                    Some(&checker),
+                    Some(project_path),
+                )
+                .is_none(),
+                "{tool_name} must not prompt when its resolved target is hard denied"
+            );
+        }
+        std::fs::remove_dir_all(project).unwrap();
+        std::fs::remove_dir_all(outside).unwrap();
+    }
+
+    #[test]
+    fn confirmation_reason_keeps_allowed_destructive_tools_with_sandbox() {
+        let project =
+            std::env::temp_dir().join(format!("neocoder-confirm-allowed-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join("app.exe"), b"program").unwrap();
+        let checker = sandbox_with_permissions(crate::sandbox::PermissionRules::default());
+        let project_path = project.to_str().unwrap();
+
+        for (tool_name, args) in [
+            ("delete_file", serde_json::json!({"path": "a.txt"})),
+            ("delete_directory", serde_json::json!({"path": "tmp"})),
+            ("debug_run", serde_json::json!({"program": "app.exe"})),
+        ] {
+            assert!(
+                ConfirmHook::confirmation_reason(
+                    tool_name,
+                    &args,
+                    Some(&checker),
+                    Some(project_path),
+                )
+                .is_some(),
+                "{tool_name} should still require confirmation after passing hard checks"
+            );
+        }
+        std::fs::remove_dir_all(project).unwrap();
+    }
+
+    #[test]
+    fn confirmation_reason_uses_executor_path_for_delete_tools() {
+        let project = std::env::temp_dir().join(format!(
+            "neocoder-confirm-delete-path-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let blocked = project.join("blocked");
+        std::fs::create_dir_all(&blocked).unwrap();
+        std::fs::write(project.join("safe.txt"), b"safe").unwrap();
+        std::fs::write(blocked.join("x"), b"blocked").unwrap();
+        let checker = crate::sandbox::SandboxChecker::new(
+            crate::sandbox::SandboxConfig {
+                blocked_paths: vec![blocked.to_string_lossy().into_owned()],
+                ..Default::default()
+            },
+            None,
+        );
+        let args = serde_json::json!({"file_path": "blocked/x", "path": "safe.txt"});
+
+        for (tool_name, expected) in [
+            ("delete_file", "Delete file: safe.txt"),
+            ("delete_directory", "Delete directory (recursive): safe.txt"),
+        ] {
+            assert_eq!(
+                ConfirmHook::confirmation_reason(
+                    tool_name,
+                    &args,
+                    Some(&checker),
+                    project.to_str(),
+                ),
+                Some(expected.into()),
+                "{tool_name} must check and describe the executor's path argument"
+            );
+        }
+        std::fs::remove_dir_all(project).unwrap();
+    }
+
+    #[test]
+    fn confirmation_reason_ignores_hard_denied_executor_path_for_delete_tools() {
+        let project = std::env::temp_dir().join(format!(
+            "neocoder-confirm-delete-blocked-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let blocked = project.join("blocked");
+        std::fs::create_dir_all(&blocked).unwrap();
+        std::fs::write(project.join("safe.txt"), b"safe").unwrap();
+        std::fs::write(blocked.join("x"), b"blocked").unwrap();
+        let checker = crate::sandbox::SandboxChecker::new(
+            crate::sandbox::SandboxConfig {
+                blocked_paths: vec![blocked.to_string_lossy().into_owned()],
+                ..Default::default()
+            },
+            None,
+        );
+        let args = serde_json::json!({"file_path": "safe.txt", "path": "blocked/x"});
+
+        for tool_name in ["delete_file", "delete_directory"] {
+            assert!(
+                ConfirmHook::confirmation_reason(
+                    tool_name,
+                    &args,
+                    Some(&checker),
+                    project.to_str(),
+                )
+                .is_none(),
+                "{tool_name} must not prompt when its executor's path argument is hard denied"
+            );
+        }
+        std::fs::remove_dir_all(project).unwrap();
+    }
+
+    #[tokio::test]
+    async fn confirm_hook_allows_unmatched_terminal_command_without_app_handle() {
+        let ctx = make_test_ctx();
+        let result = ConfirmHook
+            .pre_tool(
+                "run_terminal_command",
+                &serde_json::json!({"command": "cargo check"}),
+                &ctx,
+            )
+            .await;
+        assert!(matches!(result, HookResult::Continue));
+    }
+
+    #[tokio::test]
+    async fn confirm_hook_fails_closed_for_policy_match_without_app_handle() {
+        let project =
+            std::env::temp_dir().join(format!("neocoder-confirm-closed-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&project).unwrap();
+        let mut ctx = make_test_ctx();
+        ctx.project_path = Some(project.to_string_lossy().into_owned());
+        ctx.sandbox = Some(Arc::new(sandbox_with_permissions(
+            crate::sandbox::PermissionRules {
+                confirm_write_paths: vec![project.to_string_lossy().into_owned()],
+                confirm_commands: vec!["npm publish".into()],
+                ..Default::default()
+            },
+        )));
+
+        for (tool_name, args) in [
+            ("write_file", serde_json::json!({"path": "a.txt"})),
+            (
+                "run_terminal_command",
+                serde_json::json!({"command": "npm publish"}),
+            ),
+        ] {
+            let result = ConfirmHook.pre_tool(tool_name, &args, &ctx).await;
+            assert!(
+                matches!(result, HookResult::Deny(_)),
+                "{tool_name} must be denied when its confirmation cannot be requested"
+            );
+        }
+        std::fs::remove_dir_all(project).unwrap();
     }
 
     #[tokio::test]
@@ -1895,11 +2906,38 @@ mod tests {
 
     // ── ErrorPatternHook tests ──
 
+    #[test]
+    fn error_pattern_extracts_path_using_tool_schema() {
+        let dual_key_args = serde_json::json!({
+            "file_path": "safe",
+            "path": "confirm-target"
+        });
+        assert_eq!(
+            ErrorPatternHook::extract_file_path("edit", &dual_key_args),
+            Some("safe".into())
+        );
+        assert_eq!(
+            ErrorPatternHook::extract_file_path("write_file", &dual_key_args),
+            Some("confirm-target".into())
+        );
+        assert_eq!(
+            ErrorPatternHook::extract_file_path(
+                "write_file",
+                &serde_json::json!({"file_path": "safe"})
+            ),
+            None
+        );
+        assert_eq!(
+            ErrorPatternHook::extract_file_path("read_file", &dual_key_args),
+            Some("safe".into())
+        );
+    }
+
     #[tokio::test]
     async fn test_error_pattern_no_warning_on_success() {
         let hook = ErrorPatternHook::new();
         let ctx = make_test_ctx();
-        let args = serde_json::json!({ "file_path": "main.rs" });
+        let args = serde_json::json!({ "path": "main.rs" });
         let result = "File written successfully";
 
         let post = hook.post_tool("write_file", &args, result, &ctx).await;
@@ -1970,7 +3008,7 @@ mod tests {
 
         let hook = AuditLogHook::new(Some(tmp_dir.clone()));
         let ctx = make_test_ctx();
-        let args = serde_json::json!({ "file_path": "test.rs" });
+        let args = serde_json::json!({ "path": "test.rs" });
         let result = "File written successfully";
 
         let post = hook.post_tool("write_file", &args, result, &ctx).await;
@@ -2028,7 +3066,7 @@ mod tests {
     async fn test_file_change_tracker_handles_file_tools() {
         let hook = FileChangeTrackerHook;
         let ctx = make_test_ctx(); // app = None, so emit won't fire — but should not panic
-        let args = serde_json::json!({ "file_path": "main.rs" });
+        let args = serde_json::json!({ "path": "main.rs" });
         let result = "File written successfully";
 
         let post = hook.post_tool("write_file", &args, result, &ctx).await;
@@ -2120,6 +3158,7 @@ mod tests {
             session_id: "test-session".into(),
             agent_id: "test-agent".into(),
             project_path: None,
+            sandbox: None,
             cancelled: Arc::new(AtomicBool::new(false)),
             file_snapshots: Arc::new(std::sync::Mutex::new(snapshots)),
             file_snapshot_store: None,

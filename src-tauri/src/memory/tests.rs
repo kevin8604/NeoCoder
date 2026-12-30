@@ -496,13 +496,13 @@ fn test_long_term_cleanup_no_expired() {
     let dir = temp_test_dir("eb_cleanup_none");
     let mgr = MemoryManager::new(dir.clone());
 
-    // All fresh entries
+    let today = chrono::Utc::now().date_naive();
     let entries = vec![MemoryEntry {
         id: "entry-a".to_string(),
         key: None,
         text: "- Entry A".to_string(),
-        created: NaiveDate::from_ymd_opt(2026, 6, 25).unwrap(),
-        last_recalled: NaiveDate::from_ymd_opt(2026, 6, 26).unwrap(),
+        created: today,
+        last_recalled: today,
         recall_count: 10,
         stability: 50.0,
         section: "S".to_string(),

@@ -10,8 +10,10 @@
 //! so the dashboard never shows a fabricated cost. Local models (Ollama) and
 //! the coding models that run locally are $0 by definition.
 
+use serde::Serialize;
+
 /// (input, output) price per million tokens, in USD.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 pub struct PricePerMtok {
     pub input: f64,
     pub output: f64,

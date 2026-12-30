@@ -18,6 +18,7 @@ type EntryKind = "tool" | "model" | "status" | "thinking" | "checkpoint" | "edit
 type EntryStatus = "running" | "done" | "error" | "info";
 
 interface TimelineEntry {
+  owner?: string;
   id: string;
   kind: EntryKind;
   status: EntryStatus;
@@ -96,15 +97,19 @@ function statusIcon(status: EntryStatus, kind: EntryKind) {
   }
 }
 
-export default function AgentTimelinePanel() {
-  const [entries, setEntries] = useState<TimelineEntry[]>([]);
+export default function AgentTimelinePanel({ sessionId }: { sessionId: string }) {
+  const [history, setEntries] = useState<TimelineEntry[]>([]);
+  const entries = history.filter(e => e.owner === sessionId);
+  const sequence = useRef(0);
+  const owner = useRef("");
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const scrollRef = useRef<HTMLDivElement>(null);
-  const runningRef = useRef<TimelineEntry[]>([]);
+  const runningRef = useRef<Record<string, TimelineEntry[]>>({});
 
   const push = useCallback((entry: TimelineEntry) => {
+    const owned = { ...entry, owner: owner.current };
     setEntries((prev) => {
-      const next = [...prev, entry];
+      const next = [...prev, owned];
       return next.length > MAX_ENTRIES ? next.slice(next.length - MAX_ENTRIES) : next;
     });
   }, []);
@@ -112,7 +117,11 @@ export default function AgentTimelinePanel() {
   const handlePayload = useCallback(
     (payload: TimelinePayload) => {
       const now = Date.now();
-      let seq = 0;
+      const event = Object.values(payload)[0];
+      const id = event?.session_id || event?.plan?.session_id;
+      if (!id) return;
+      owner.current = id;
+      let seq = ++sequence.current;
 
       if (payload.ToolCall) {
         const tc = payload.ToolCall.tool_call;
@@ -124,12 +133,12 @@ export default function AgentTimelinePanel() {
           detail: summarizeArgs(tc.arguments),
           time: now,
         };
-        runningRef.current = [...runningRef.current, entry];
+        runningRef.current[id] = [...(runningRef.current[id] || []), entry];
         push(entry);
       }
 
       if (payload.ToolResult) {
-        const open = runningRef.current;
+        const open = runningRef.current[id] || [];
         const result = payload.ToolResult.result || "";
         const isError =
           result.startsWith("Error") ||
@@ -140,7 +149,7 @@ export default function AgentTimelinePanel() {
         if (open.length > 0) {
           // Complete the most recent running tool call
           const last = open[open.length - 1];
-          runningRef.current = open.slice(0, -1);
+          runningRef.current[id] = open.slice(0, -1);
           setEntries((prev) =>
             prev.map((e) =>
               e.id === last.id
@@ -290,12 +299,15 @@ export default function AgentTimelinePanel() {
   );
 
   useEffect(() => {
+    let disposed = false;
     let unlisten: UnlistenFn | null = null;
     async function setup() {
-      unlisten = await listenToEvent<TimelinePayload>("chat-event", handlePayload);
+      unlisten = await listenToEvent<TimelinePayload>("chat-event", payload => { if (!disposed) handlePayload(payload); });
+      if (disposed) unlisten?.();
     }
     setup();
     return () => {
+      disposed = true;
       if (unlisten) unlisten();
     };
   }, [handlePayload]);
@@ -346,8 +358,8 @@ export default function AgentTimelinePanel() {
           <button
             className="file-explorer-action-btn"
             onClick={() => {
-              setEntries([]);
-              runningRef.current = [];
+              setEntries(prev => prev.filter(e => e.owner !== sessionId));
+              delete runningRef.current[sessionId];
             }}
             title="Clear timeline"
           >

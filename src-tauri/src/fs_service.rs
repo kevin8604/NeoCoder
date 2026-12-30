@@ -86,6 +86,20 @@ impl FileService {
             .map_err(|e| format!("Failed to append to {}: {}", path.display(), e))
     }
 
+    /// Delete exactly one file without ever falling back to recursive removal.
+    pub fn remove_file(
+        path: &Path,
+        project: Option<&str>,
+        sandbox: Option<&SandboxChecker>,
+    ) -> Result<(), String> {
+        if let Some(sb) = sandbox {
+            sb.check_path(path, project, true)
+                .map_err(|e| format!("Sandbox blocked: {}", e))?;
+        }
+        std::fs::remove_file(path)
+            .map_err(|e| format!("Failed to delete file {}: {}", path.display(), e))
+    }
+
     /// 删除文件或目录（目录递归删除），与 commands::delete_file 语义一致
     pub fn remove(
         path: &Path,

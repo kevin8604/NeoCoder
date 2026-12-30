@@ -384,7 +384,10 @@ pub fn load_fixtures(dir: &std::path::Path) -> Vec<EvalFixture> {
 
 /// Parse a single fixture from YAML text. Exposed for tests.
 pub fn parse_fixture(text: &str) -> Result<EvalFixture, String> {
-    serde_yaml::from_str(text).map_err(|e| e.to_string())
+    // Repository fixtures encode enum variants as single-key maps. Also
+    // accept previously exported YAML with explicit variant tags.
+    serde_yaml::with::singleton_map_recursive::deserialize(serde_yaml::Deserializer::from_str(text))
+        .or_else(|map_error| serde_yaml::from_str(text).map_err(|_| map_error.to_string()))
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────

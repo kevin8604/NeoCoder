@@ -181,6 +181,29 @@ impl SessionStorage {
         Ok(())
     }
 
+    /// Rename a session by rewriting its `session.md` frontmatter. Missing
+    /// metadata is created instead of skipped, so a session that somehow has
+    /// messages but no `session.md` can still be renamed.
+    pub fn update_title(&self, session_id: &str, title: &str) -> Result<(), String> {
+        let dir = self.session_path(session_id);
+        fs::create_dir_all(&dir).map_err(|e| format!("Failed to create session dir: {}", e))?;
+        let path = dir.join("session.md");
+        let existing = fs::read_to_string(&path).unwrap_or_default();
+        let created_at = Self::parse_session_meta(&existing)
+            .map(|m| m.created_at)
+            .unwrap_or_else(|| chrono::Utc::now().to_rfc3339());
+
+        let meta = SessionMeta {
+            id: session_id.to_string(),
+            title: title.to_string(),
+            created_at,
+        };
+        let yaml = serde_yaml::to_string(&meta)
+            .map_err(|e| format!("Failed to serialize session meta: {}", e))?;
+        fs::write(&path, format!("---\n{}---\n", yaml))
+            .map_err(|e| format!("Failed to write session.md: {}", e))
+    }
+
     // ── Conversation Branching ──────────────────────────────────────
 
     fn branches_path(&self, session_id: &str) -> PathBuf {

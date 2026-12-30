@@ -115,16 +115,26 @@ jobs:
 
   # ── Frontend: type-check + production build ─────────────────────────────
   frontend:
-    name: frontend typecheck + build
-    runs-on: ubuntu-latest
+    name: frontend and headless (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 24
           cache: npm
       - run: npm ci
-      - name: TypeScript check
-        run: npx tsc --noEmit
-      - name: Vite production build
-        run: npx vite build
+      - run: npm test
+      - run: npm run build
+      - run: npm run check:bundle
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt -p neocoder-headless --check
+      - run: cargo clippy --locked -p neocoder-headless --all-targets -- -D warnings
+      - run: cargo test --locked -p neocoder-headless

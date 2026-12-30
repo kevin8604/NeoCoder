@@ -12,7 +12,7 @@ use std::path::Path;
 pub struct RunTests;
 
 /// Detect a test command for the given project directory.
-fn detect_test_command(dir: &str) -> Option<String> {
+pub(crate) fn detect_test_command(dir: &str) -> Option<String> {
     let p = Path::new(dir);
     if p.join("Cargo.toml").exists() {
         return Some("cargo test".to_string());

@@ -81,6 +81,10 @@ pub struct CodeIndexer {
 }
 
 impl CodeIndexer {
+    pub(crate) fn empty_copy(&self) -> Self {
+        Self::new(self.provider.clone(), self.api_key.clone(), self.base_url.clone(), self.embed_model.clone())
+    }
+
     pub fn new(
         provider: LlmProvider,
         api_key: String,

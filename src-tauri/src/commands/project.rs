@@ -8,8 +8,15 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use tauri::{Manager, State};
 
-/// Global file snapshots for EditDiff accept/reject
-pub type FileSnapshots = Arc<std::sync::Mutex<HashMap<String, String>>>;
+/// Distinct from FileSnapshotStore: review records include the post-edit version.
+#[derive(Default)]
+pub struct FileSnapshots(std::sync::Mutex<HashMap<String, HashMap<String, ReviewFile>>>);
+
+#[derive(Clone)]
+pub struct ReviewFile {
+    pub original: String,
+    pub edited: Option<String>,
+}
 
 #[derive(serde::Serialize)]
 pub struct FileTreeItem {
@@ -215,87 +222,105 @@ pub async fn rename_file(source: String, destination: String) -> Result<(), Stri
     )
 }
 
-/// Save file snapshots into global state for accept/reject
-/// Called by AgentLoop after computing diffs
-pub fn save_snapshots(snapshots: HashMap<String, String>, global: &FileSnapshots) {
-    if let Ok(mut s) = global.lock() {
-        *s = snapshots;
+pub fn save_snapshots(session: &str, files: HashMap<String, ReviewFile>, global: &FileSnapshots) {
+    let mut store = global.0.lock().unwrap_or_else(|e| e.into_inner());
+    store.insert(session.to_string(), files);
+}
+
+fn decide(
+    store: &FileSnapshots,
+    session: &str,
+    path: Option<String>,
+    keep: bool,
+) -> Result<usize, String> {
+    let mut sessions = store.0.lock().map_err(|e| e.to_string())?;
+    let files = sessions.get_mut(session).ok_or("没有此会话的文件快照")?;
+    let paths: Vec<_> = match path {
+        Some(p) if files.contains_key(&p) => vec![p],
+        Some(_) => return Err("文件不属于此任务或已经处理".into()),
+        None => files.keys().cloned().collect(),
+    };
+    if !keep {
+        for p in &paths {
+            let current = match std::fs::read_to_string(p) {
+                Ok(text) => Some(text),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => return Err(e.to_string()),
+            };
+            if current != files[p].edited {
+                return Err(format!("文件已有其他修改，不能撤销：{p}"));
+            }
+        }
     }
+    for p in &paths {
+        if !keep {
+            std::fs::write(p, &files[p].original).map_err(|e| e.to_string())?;
+        }
+        files.remove(p);
+    }
+    if files.is_empty() {
+        sessions.remove(session);
+    }
+    Ok(paths.len())
 }
 
 #[tauri::command]
-pub async fn accept_change(
-    _snapshots: State<'_, FileSnapshots>,
-    _file_path: String,
-) -> Result<(), String> {
-    // Changes are already applied by the Agent; just acknowledge
-    // (snapshot will be overwritten on next Agent run)
-    Ok(())
-}
-
-#[tauri::command]
-pub async fn reject_change(
+pub fn accept_change(
     snapshots: State<'_, FileSnapshots>,
+    session_id: String,
     file_path: String,
 ) -> Result<(), String> {
-    let original = {
-        let s = snapshots.lock().map_err(|e| format!("Lock error: {}", e))?;
-        s.get(&file_path).cloned()
-    };
-    if let Some(content) = original {
-        // Restore original file content
-        std::fs::write(&file_path, &content)
-            .map_err(|e| format!("Failed to restore file: {}", e))?;
-        // Clear snapshot for this file
-        if let Ok(mut s) = snapshots.lock() {
-            s.remove(&file_path);
-        }
-        Ok(())
-    } else {
-        Err(format!("No snapshot found for file: {}", file_path))
-    }
+    decide(&snapshots, &session_id, Some(file_path), true).map(|_| ())
+}
+#[tauri::command]
+pub fn reject_change(
+    snapshots: State<'_, FileSnapshots>,
+    session_id: String,
+    file_path: String,
+) -> Result<(), String> {
+    decide(&snapshots, &session_id, Some(file_path), false).map(|_| ())
+}
+#[tauri::command]
+pub fn accept_all_changes(
+    snapshots: State<'_, FileSnapshots>,
+    session_id: String,
+) -> Result<usize, String> {
+    decide(&snapshots, &session_id, None, true)
+}
+#[tauri::command]
+pub fn reject_all_changes(
+    snapshots: State<'_, FileSnapshots>,
+    session_id: String,
+) -> Result<usize, String> {
+    decide(&snapshots, &session_id, None, false)
 }
 
-#[tauri::command]
-pub async fn accept_all_changes(snapshots: State<'_, FileSnapshots>) -> Result<usize, String> {
-    // Changes are already applied by the Agent; just acknowledge all
-    let count = {
-        let s = snapshots.lock().map_err(|e| format!("Lock error: {}", e))?;
-        s.len()
-    };
-    // Clear all snapshots
-    if let Ok(mut s) = snapshots.lock() {
-        s.clear();
+#[cfg(test)]
+mod review_tests {
+    use super::*;
+    #[test]
+    fn sessions_cannot_restore_each_others_files() {
+        let store = FileSnapshots::default();
+        let file = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let path = file.to_string_lossy().to_string();
+        let snapshot = |before: &str, after: &str| {
+            HashMap::from([(
+                path.clone(),
+                ReviewFile {
+                    original: before.into(),
+                    edited: Some(after.into()),
+                },
+            )])
+        };
+        save_snapshots("a", snapshot("base", "first"), &store);
+        save_snapshots("b", snapshot("first", "second"), &store);
+        std::fs::write(&file, "second").unwrap();
+        assert!(decide(&store, "a", None, false).is_err());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "second");
+        assert_eq!(decide(&store, "b", None, false).unwrap(), 1);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "first");
+        assert_eq!(decide(&store, "a", Some(path), true).unwrap(), 1);
+        assert!(decide(&store, "a", None, false).is_err());
+        std::fs::remove_file(file).unwrap();
     }
-    Ok(count)
-}
-
-#[tauri::command]
-pub async fn reject_all_changes(snapshots: State<'_, FileSnapshots>) -> Result<usize, String> {
-    let entries: Vec<(String, String)> = {
-        let s = snapshots.lock().map_err(|e| format!("Lock error: {}", e))?;
-        s.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
-    };
-
-    let count = entries.len();
-    let mut errors: Vec<String> = Vec::new();
-
-    for (path, original) in entries {
-        if let Err(e) = std::fs::write(&path, &original) {
-            errors.push(format!("{}: {}", path, e));
-        }
-    }
-
-    // Clear all snapshots
-    if let Ok(mut s) = snapshots.lock() {
-        s.clear();
-    }
-
-    if !errors.is_empty() {
-        return Err(format!(
-            "Some files failed to restore: {}",
-            errors.join("; ")
-        ));
-    }
-    Ok(count)
 }

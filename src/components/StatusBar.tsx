@@ -48,7 +48,7 @@ export default function StatusBar({
   localModelRunning,
 }: StatusBarProps) {
   const projectName = projectPath
-    ? projectPath.split("\\").pop() || projectPath.split("/").pop()
+    ? projectPath.split(/[\\/]/).pop()
     : "";
 
   return (
@@ -56,12 +56,12 @@ export default function StatusBar({
       <div className="status-left">
         <div className="status-item" onClick={onExplorerClick} title="Toggle File Explorer (Ctrl+B)">
           <Folder size={13} />
-          <span>Explorer</span>
+          <span>文件</span>
         </div>
         {fileCount !== undefined && (
           <div className="status-item" title="Open files">
             <FileText size={13} />
-            <span>{fileCount} files</span>
+            <span>已打开 {fileCount} 个文件</span>
           </div>
         )}
       </div>
@@ -81,63 +81,32 @@ export default function StatusBar({
       </div>
 
       <div className="status-right">
-        <div className="status-item" onClick={onSearchClick} title="Search Codebase (Ctrl+Shift+F)">
-          <Search size={13} />
-          <span>Search</span>
-        </div>
-
-        <div className="status-item" onClick={onCloudClick} title="Cloud Agents">
-          <Cloud size={13} />
-          <span>Cloud</span>
-        </div>
-
-        <div className="status-item" onClick={onGraphClick} title="Dependency Graph">
-          <BarChart3 size={13} />
-          <span>Graph</span>
-        </div>
-
-        <div className="status-item" onClick={onCheckpointsClick} title="Checkpoints (iteration snapshots & diff)">
-          <History size={13} />
-          <span>Checkpoints</span>
-        </div>
-
-        <div className="status-item" onClick={onTimelineClick} title="Agent Timeline (tool calls & events)">
-          <Activity size={13} />
-          <span>Timeline</span>
-        </div>
-
-        <div className="status-item" onClick={onMemoryClick} title="Memory Panel">
-          <Brain size={13} />
-          <span>Memory</span>
-        </div>
-
-        <div className="status-item" onClick={onInsightsClick} title="Insights (Telemetry & Agent Logs)">
-          <TrendingUp size={13} />
-          <span>Insights</span>
-        </div>
-
-        <div className="status-item" onClick={onEvalClick} title="Evals (agent regression suite)">
-          <FlaskConical size={13} />
-          <span>Evals</span>
-        </div>
-
-        <div className="status-item" onClick={onLessonsClick} title="Failure lessons (cross-session)">
-          <Bug size={13} />
-          <span>Lessons</span>
-        </div>
-
-        <div className="status-item" onClick={onChatClick} title="Toggle Chat (Ctrl+\\)">
-          <MessageSquare size={13} />
-          <span>Chat</span>
-        </div>
-
-        <div className="status-item">
-          <span
-            className={`status-dot ${llmConnected ? "connected" : "disconnected"}`}
-          />
-          <span>{llmConnected ? "LLM Connected" : "LLM Offline"}</span>
-        </div>
-
+        <details className="toolbox" onBlur={e => {
+          if (!e.currentTarget.contains(e.relatedTarget)) e.currentTarget.open = false;
+        }}>
+          <summary>工具与面板 ⌃</summary>
+          <div>
+            {([
+              [Search, "搜索代码", onSearchClick, "search"],
+              [Cloud, "后台任务", onCloudClick, "cloud"],
+              [BarChart3, "依赖图", onGraphClick, "graph"],
+              [History, "检查点", onCheckpointsClick, "checkpoints"],
+              [Activity, "执行时间线", onTimelineClick, "timeline"],
+              [Brain, "记忆", onMemoryClick, "memory"],
+              [TrendingUp, "用量与日志", onInsightsClick, "insights"],
+              [FlaskConical, "评估", onEvalClick, "eval"],
+              [Bug, "失败经验", onLessonsClick, "lessons"],
+              [MessageSquare, "对话", onChatClick, "chat"],
+            ] as const).map(([Icon, label, click, view]) => (
+              <button key={view} aria-pressed={activeView === view}
+                disabled={!projectPath && ["graph", "checkpoints", "search"].includes(view)}
+                onClick={e => { e.currentTarget.closest("details")!.open = false; click?.(); }}>
+                <Icon size={15}/>{label}
+              </button>
+            ))}
+          </div>
+        </details>
+        {llmConnected && <span className="live">LLM 已连接</span>}
         {localModelRunning !== undefined && localModelRunning !== null && (
           <div className="status-item" title="Local model (Ollama) status — auto-degrades to remote when offline">
             <span

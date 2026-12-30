@@ -15,7 +15,7 @@ import { useEffect, useRef, useCallback, useState } from "react";
 const DEFAULT_COLS = 80;
 const DEFAULT_ROWS = 24;
 
-export default function TerminalPanel() {
+export default function TerminalPanel({ sessionId, projectPath }: { sessionId: string; projectPath: string }) {
   const terminalRef = useRef<HTMLDivElement>(null);
   const xtermRef = useRef<any>(null);
   const fitAddonRef = useRef<any>(null);
@@ -26,6 +26,7 @@ export default function TerminalPanel() {
   // ── Initialize xterm.js ────────────────────────────────────────
   useEffect(() => {
     let mounted = true;
+    let removeResize = () => {};
     let xterm: any = null;
     let fitAddon: any = null;
 
@@ -119,7 +120,7 @@ export default function TerminalPanel() {
             const dims = fitAddon.proposeDimensions();
             if (dims && xtermRef.current) {
               import("@tauri-apps/api/core").then(({ invoke }) => {
-                invoke("resize_terminal", {
+                invoke("resize_terminal", { sessionId,
                   cols: dims.cols,
                   rows: dims.rows,
                 }).catch(() => {});
@@ -131,26 +132,27 @@ export default function TerminalPanel() {
         };
 
         window.addEventListener("resize", handleResize);
+        removeResize = () => window.removeEventListener("resize", handleResize);
 
         // ── Setup Tauri event listeners ────────────────────────
         const { listen } = await import("@tauri-apps/api/event");
 
         // Listen for pty output
-        const unlistenOutput = await listen<string>("pty-output", (event) => {
+        const unlistenOutput = await listen<string>("pty-output-" + sessionId, (event) => {
           if (xtermRef.current) {
             xtermRef.current.write(event.payload);
           }
         });
 
         // Listen for pty errors
-        const unlistenError = await listen<string>("pty-error", (event) => {
+        const unlistenError = await listen<string>("pty-error-" + sessionId, (event) => {
           if (xtermRef.current) {
             xtermRef.current.write(`\r\n\x1b[31m[ERROR]\x1b[0m ${event.payload}\r\n`);
           }
         });
 
         // Listen for pty exit
-        const unlistenExit = await listen<string>("pty-exit", (event) => {
+        const unlistenExit = await listen<string>("pty-exit-" + sessionId, (event) => {
           if (xtermRef.current) {
             xtermRef.current.write(`\r\n\x1b[33m${event.payload}\x1b[0m\r\n`);
           }
@@ -158,12 +160,13 @@ export default function TerminalPanel() {
           setStatus("Terminated");
         });
 
+        if (!mounted) { unlistenOutput(); unlistenError(); unlistenExit(); return; }
         unlistenRef.current = [unlistenOutput, unlistenError, unlistenExit];
 
         // ── Handle user input ──────────────────────────────────
         xterm.onData((data: string) => {
           import("@tauri-apps/api/core").then(({ invoke }) => {
-            invoke("write_stdin", { data }).catch((err) => {
+            invoke("write_stdin", { sessionId, data }).catch((err) => {
               console.error("Failed to write to terminal:", err);
             });
           });
@@ -172,7 +175,7 @@ export default function TerminalPanel() {
         // ── Start the terminal process ─────────────────────────
         try {
           const { invoke } = await import("@tauri-apps/api/core");
-          await invoke("start_terminal");
+          await invoke("start_terminal", { sessionId, projectPath: projectPath || null });
           setIsRunning(true);
           setStatus("Ready");
           // Write initial newline to get a prompt
@@ -200,12 +203,13 @@ export default function TerminalPanel() {
 
     return () => {
       mounted = false;
+      removeResize();
       // Cleanup event listeners
       unlistenRef.current.forEach((fn) => fn());
       unlistenRef.current = [];
       // Stop terminal
-      import("@tauri-apps/api/core")
-        .then(({ invoke }) => invoke("stop_terminal").catch(() => {}))
+      if (xterm) import("@tauri-apps/api/core")
+        .then(({ invoke }) => invoke("stop_terminal", { sessionId }).catch(() => {}))
         .catch(() => {});
       // Dispose xterm
       if (xterm) {
@@ -226,7 +230,7 @@ export default function TerminalPanel() {
           const dims = fitAddonRef.current.proposeDimensions();
           if (dims) {
             import("@tauri-apps/api/core").then(({ invoke }) => {
-              invoke("resize_terminal", {
+              invoke("resize_terminal", { sessionId,
                 cols: dims.cols,
                 rows: dims.rows,
               }).catch(() => {});
@@ -247,8 +251,8 @@ export default function TerminalPanel() {
     setStatus("Restarting...");
     try {
       const { invoke } = await import("@tauri-apps/api/core");
-      await invoke("stop_terminal");
-      await invoke("start_terminal");
+      await invoke("stop_terminal", { sessionId });
+      await invoke("start_terminal", { sessionId, projectPath: projectPath || null });
       setIsRunning(true);
       setStatus("Ready");
       if (xtermRef.current) {
@@ -265,7 +269,7 @@ export default function TerminalPanel() {
       <div className="terminal-header">
         <div className="terminal-header-left">
           <span className="terminal-icon"></span>
-          <span className="terminal-title">Terminal</span>
+          <span className="terminal-title" title={projectPath}>终端 · {projectPath.split(/[\\/]/).pop() || "本地"}</span>
           <span className={`terminal-status ${isRunning ? "running" : "stopped"}`}>
             {status}
           </span>

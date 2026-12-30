@@ -22,7 +22,7 @@ interface CheckpointEntry extends Checkpoint {
   sessionTitle: string;
 }
 
-export default function CheckpointPanel({ projectPath }: { projectPath: string }) {
+export default function CheckpointPanel({ projectPath, sessionId }: { projectPath: string; sessionId?: string }) {
   const [entries, setEntries] = useState<CheckpointEntry[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -39,6 +39,7 @@ export default function CheckpointPanel({ projectPath }: { projectPath: string }
       const sessions = await getSessions();
       const all: CheckpointEntry[] = [];
       for (const s of sessions) {
+        if (sessionId && sessionId !== s.id) continue;
         const cps = await listCheckpoints(s.id);
         for (const cp of cps) {
           all.push({ ...cp, sessionId: s.id, sessionTitle: s.title || s.id.slice(0, 8) });
@@ -50,7 +51,7 @@ export default function CheckpointPanel({ projectPath }: { projectPath: string }
       setError(e instanceof Error ? e.message : String(e));
     }
     setLoading(false);
-  }, []);
+  }, [sessionId]);
 
   useEffect(() => {
     loadCheckpoints();

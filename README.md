@@ -11,6 +11,17 @@
 
 NeoCoder is a desktop AI coding assistant built with **Tauri 2.0 + React + Rust**. It combines a full-featured code editor with an AI chat panel, intelligent code completion, RAG-based code search, multi-agent orchestration, and LSP integration.
 
+### Working with NeoCoder
+
+Open a Git project and create a task. Choose a separate worktree for parallel edits, then use the task center to set priorities, dependencies and retries. Review the diff before merging or pushing.
+
+- **Autonomous tasks** can run planning and QA analysis in parallel, verify changes and retry a failed check within a fixed budget.
+- **Preview** connects to a local HTTP development server using a temporary Chrome, Edge or Chromium profile. Select an element to find source candidates, inspect errors and prepare a debugging prompt.
+- **Permissions** include read-only and workspace-only Agent profiles. Use the settings panel to test a rule before saving it. Project scripts run with your local user privileges.
+- **Headless CLI** supports stdin, JSONL events and opt-in live evaluations. Run `cargo run --locked -p neocoder-headless -- --help` without starting the desktop app.
+
+See the [workflow guides](#使用指南) for setup and limitations.
+
 ### Features
 
 - **Three Chat Modes** — Ask (Q&A), Edit (code suggestions with diff preview), Agent (autonomous tool execution)
@@ -32,7 +43,7 @@ NeoCoder is a desktop AI coding assistant built with **Tauri 2.0 + React + Rust*
 - **Inline Chat** — Multi-turn conversational editing: Ctrl+K on a selection, then keep refining the result with follow-up instructions before accepting
 - **Symbol Mentions** — `@symbolName` in chat resolves document symbols via LSP and attaches the file at the definition line
 - **Line-Level Completion** — Tab accepts the whole ghost text; Ctrl/Cmd+Right accepts only the current line
-- **Security** — Dangerous command interception, operation confirmation dialogs, API key encryption
+- **Security** — Dangerous command interception, operation confirmation dialogs, API key obfuscation
 
 ### Tech Stack
 
@@ -49,19 +60,19 @@ NeoCoder is a desktop AI coding assistant built with **Tauri 2.0 + React + Rust*
 
 ### Prerequisites
 
-- [Node.js](https://nodejs.org/) >= 18
-- [Rust](https://www.rust-lang.org/tools/install) >= 1.85 (Edition 2024)
+- [Node.js](https://nodejs.org/) 24 (CI)
+- [Rust](https://www.rust-lang.org/tools/install) stable (Edition 2024)
 - [Tauri 2.0 prerequisites](https://v2.tauri.app/start/prerequisites/)
 
 ### Getting Started
 
 ```bash
 # Clone the repository
-git clone https://github.com/your-username/NeoCoder.git
+git clone https://github.com/kevin8604/NeoCoder.git
 cd NeoCoder
 
 # Install frontend dependencies
-npm install
+npm ci
 
 # Run in development mode
 npm run tauri dev
@@ -74,8 +85,11 @@ npm run tauri build
 
 ```
 NeoCoder/
+├── headless/                     # Standalone CLI and model evaluation
 ├── src/                          # Frontend (React + TypeScript)
 │   ├── components/               # UI components
+│   │   ├── TaskWorkspace.tsx     # Sessions and worktrees
+│   │   ├── PreviewPanel.tsx      # Browser preview and diagnostics
 │   │   ├── ChatPanel.tsx         # AI chat panel (Ask/Edit/Agent)
 │   │   ├── CodeEditor.tsx        # CodeMirror 6 editor
 │   │   ├── FileExplorer.tsx      # File tree browser
@@ -87,11 +101,11 @@ NeoCoder/
 │   └── styles/global.css         # Catppuccin Mocha theme
 ├── src-tauri/                    # Backend (Rust)
 │   ├── src/
-│   │   ├── agent/                # Agent system + 19 tools
+│   │   ├── agent/                # Agent loop, tools and verification
 │   │   ├── chat/                 # Chat message models
 │   │   ├── commands/             # Tauri commands (40+ APIs)
 │   │   ├── completion/           # FIM code completion
-│   │   ├── config/               # Settings & API key encryption
+│   │   ├── config/               # Settings & API key obfuscation
 │   │   ├── llm/                  # Multi-provider LLM communication
 │   │   ├── lsp/                  # LSP protocol implementation
 │   │   ├── memory/               # Session/long-term/dreaming memory
@@ -121,8 +135,8 @@ NeoCoder/
 | `get_diagnostics` | Compiler/linter diagnostics | |
 | `memory_search` | Memory system semantic search | |
 | `run_terminal_command` | Execute shell commands | Yes |
-| `run_tests` | Detect project type & run tests (read-only) | |
-| `run_build` | Detect project type & run build (read-only) | |
+| `run_tests` | Detect project type & run project tests | |
+| `run_build` | Detect project type & run the build | |
 | `run_terminal_session` | Persistent PTY shell session | |
 | `git_status` / `git_diff` / `git_log` / `git_blame` | Inspect repo state & history | |
 | `git_commit` | Stage & commit changes (`auto_summary` derives message from diff) | |
@@ -160,6 +174,22 @@ MIT
 
 NeoCoder 是一款基于 **Tauri 2.0 + React + Rust** 构建的桌面 AI 编程助手。它将全功能代码编辑器与 AI 对话面板、智能代码补全、RAG 代码搜索、多 Agent 协作和 LSP 语言服务器集成于一体。
 
+### 使用指南
+
+打开 Git 项目后，新建任务并选择工作目录。需要并行修改代码时，为各任务创建独立工作树。完成后在「变更」面板审查差异，再选择合并或推送。
+
+| 想完成的操作 | 入口与文档 |
+| --- | --- |
+| 并行开发、配置队列、处理冲突或修复 CI | [任务中心与变更面板](docs/task-workflows.md) |
+| 配置企业仓库、迁移工作流、管理插件和团队包 | [团队与扩展](docs/workspace-packs.md) |
+| 使用项目记忆、协作规划、自动验证和失败修复 | [Agent → 自主](docs/autonomous-tasks.md) |
+| 启动本地预览、选取元素、定位源码、复测异常 | [顶部工具栏 → 预览](docs/preview-and-permissions.md) |
+| 限制 Agent 读写和命令权限、试算规则 | [设置 → Sandbox / 权限策略](docs/preview-and-permissions.md#权限配置) |
+| 在终端调用模型、消费 JSONL 或运行真实评估 | [Headless CLI 与模型评估](docs/headless.md) |
+| 了解组件边界、任务生命周期与本地测试 | [架构与开发说明](ARCHITECTURE.md) |
+
+预览需要本机安装 Chrome、Edge 或 Chromium。启动项目脚本前请确认项目可信。真实模型评估和协作分析会向当前模型发送数据，可能产生费用。
+
 ### 核心功能
 
 - **三种对话模式** — Ask（问答）、Edit（带 diff 预览的代码建议）、Agent（自主工具执行）
@@ -181,7 +211,7 @@ NeoCoder 是一款基于 **Tauri 2.0 + React + Rust** 构建的桌面 AI 编程�
 - **Inline Chat** — 多轮对话式编辑：Ctrl+K 选中代码后，可反复追加指令优化结果再接受
 - **符号级 @ 引用** — 输入 `@符号名` 时通过 LSP 解析当前文件符号，按定义行附加文件
 - **行级补全接受** — Tab 接受整段幽灵文本，Ctrl/Cmd+Right 仅接受当前行
-- **安全机制** — 危险命令拦截、操作确认对话框、API Key 加密存储
+- **安全机制** — 危险命令拦截、操作确认对话框、API Key 混淆存储
 
 ### 技术栈
 
@@ -198,19 +228,19 @@ NeoCoder 是一款基于 **Tauri 2.0 + React + Rust** 构建的桌面 AI 编程�
 
 ### 环境要求
 
-- [Node.js](https://nodejs.org/) >= 18
-- [Rust](https://www.rust-lang.org/tools/install) >= 1.85 (Edition 2024)
+- [Node.js](https://nodejs.org/) 24 (CI)
+- [Rust](https://www.rust-lang.org/tools/install) stable (Edition 2024)
 - [Tauri 2.0 前置条件](https://v2.tauri.app/start/prerequisites/)
 
 ### 快速开始
 
 ```bash
 # 克隆仓库
-git clone https://github.com/your-username/NeoCoder.git
+git clone https://github.com/kevin8604/NeoCoder.git
 cd NeoCoder
 
 # 安装前端依赖
-npm install
+npm ci
 
 # 开发模式运行
 npm run tauri dev
@@ -223,8 +253,11 @@ npm run tauri build
 
 ```
 NeoCoder/
+├── headless/                     # 独立 CLI 和模型评估
 ├── src/                          # 前端 (React + TypeScript)
 │   ├── components/               # UI 组件
+│   │   ├── TaskWorkspace.tsx     # 会话和工作树
+│   │   ├── PreviewPanel.tsx      # 浏览器预览和诊断
 │   │   ├── ChatPanel.tsx         # AI 对话面板 (Ask/Edit/Agent)
 │   │   ├── CodeEditor.tsx        # CodeMirror 6 编辑器
 │   │   ├── FileExplorer.tsx      # 文件树浏览器
@@ -236,11 +269,11 @@ NeoCoder/
 │   └── styles/global.css         # Catppuccin Mocha 主题
 ├── src-tauri/                    # 后端 (Rust)
 │   ├── src/
-│   │   ├── agent/                # Agent 系统 + 19 个工具
+│   │   ├── agent/                # Agent 循环、工具与验证
 │   │   ├── chat/                 # 对话消息模型
 │   │   ├── commands/             # Tauri 命令 (40+ API)
 │   │   ├── completion/           # FIM 代码补全
-│   │   ├── config/               # 设置 & API Key 加密
+│   │   ├── config/               # 设置 & API Key 混淆
 │   │   ├── llm/                  # 多提供商 LLM 通信
 │   │   ├── lsp/                  # LSP 协议实现
 │   │   ├── memory/               # 会话/长期/Dreaming 记忆
@@ -270,8 +303,8 @@ NeoCoder/
 | `get_diagnostics` | 编译器/linter 诊断 | |
 | `memory_search` | 记忆系统语义搜索 | |
 | `run_terminal_command` | 执行终端命令 | 是 |
-| `run_tests` | 识别项目类型并运行测试（只读） | |
-| `run_build` | 识别项目类型并运行构建（只读） | |
+| `run_tests` | 识别项目类型并运行项目测试 | |
+| `run_build` | 识别项目类型并运行项目构建 | |
 | `run_terminal_session` | 持久化 PTY shell 会话 | |
 | `git_status` / `git_diff` / `git_log` / `git_blame` | 查看仓库状态与历史 | |
 | `git_commit` | 提交变更（`auto_summary` 从 diff 推导消息） | |

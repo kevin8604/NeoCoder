@@ -47,6 +47,56 @@ pub async fn compact_if_needed(
     base_url: Option<&str>,
     model: &str,
 ) -> Result<Vec<llm::ChatMessage>, String> {
+    compact_with(
+        messages,
+        system_prompt,
+        max_context_tokens,
+        provider,
+        api_key,
+        base_url,
+        model,
+        None,
+    )
+    .await
+}
+
+/// Manual compaction for the `/compact` command: same policy, always taken,
+/// plus an optional focus instruction that biases what the summary keeps.
+/// Returns the unchanged list when there is too little history to compress —
+/// the caller detects that by comparing lengths and tells the user.
+pub async fn compact_now(
+    messages: &[llm::ChatMessage],
+    system_prompt: &str,
+    provider: &LlmProvider,
+    api_key: &str,
+    base_url: Option<&str>,
+    model: &str,
+    focus: Option<&str>,
+) -> Result<Vec<llm::ChatMessage>, String> {
+    // A zero budget makes the threshold zero, so the size check never skips.
+    compact_with(
+        messages,
+        system_prompt,
+        0,
+        provider,
+        api_key,
+        base_url,
+        model,
+        focus,
+    )
+    .await
+}
+
+async fn compact_with(
+    messages: &[llm::ChatMessage],
+    system_prompt: &str,
+    max_context_tokens: usize,
+    provider: &LlmProvider,
+    api_key: &str,
+    base_url: Option<&str>,
+    model: &str,
+    focus: Option<&str>,
+) -> Result<Vec<llm::ChatMessage>, String> {
     if messages.len() < MIN_MESSAGES_FOR_COMPACT {
         return Ok(messages.to_vec());
     }
@@ -191,6 +241,12 @@ pub async fn compact_if_needed(
         String::new()
     };
 
+    // `/compact <侧重点>`: bias the summary toward what the user still needs.
+    let focus_context = match focus.map(str::trim).filter(|f| !f.is_empty()) {
+        Some(f) => format!("Priority for this summary: {}", f.replace('\n', " ")),
+        None => String::new(),
+    };
+
     let summary_prompt = format!(
         "You are a conversation compaction engine. Summarize this coding session.\n\n\
          Output at most 12 bullet points covering:\n\
@@ -204,9 +260,9 @@ pub async fn compact_if_needed(
          - Be concise. Each bullet point must be one sentence.\n\
          - Do NOT restate the conversation verbatim. Synthesize.\n\
          - Omit trivial tool outputs (file reads, directory listings).\n\
-         - Output ONLY the bullet points, no preamble or closing.{}\n\n\
+         - Output ONLY the bullet points, no preamble or closing.{}\n{}\n\
          Conversation:\n{}",
-        flush_context, conversation_text
+        flush_context, focus_context, conversation_text
     );
 
     let request = llm::ChatRequestParams {

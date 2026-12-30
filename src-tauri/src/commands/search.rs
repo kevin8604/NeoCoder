@@ -1,18 +1,38 @@
 use crate::config::AppSettings;
 use crate::rag::{CodeIndexer, SearchResult};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::collections::HashMap;
+
+/// Worktrees must never replace the primary workspace's persisted index.
+#[derive(Default)]
+pub struct TreeIndexes(Mutex<HashMap<String, Arc<CodeIndexer>>>);
+
+pub fn scoped_index(app: &tauri::AppHandle, path: Option<&str>) -> Option<Arc<CodeIndexer>> {
+    let index = app.try_state::<Arc<CodeIndexer>>()?;
+    if !super::worktree::is_managed(path) { return Some(index.inner().clone()); }
+    let trees = app.try_state::<TreeIndexes>()?;
+    let mut indexes = trees.0.lock().ok()?;
+    Some(indexes.entry(path?.to_owned()).or_insert_with(|| Arc::new(index.empty_copy())).clone())
+}
+
+pub fn forget_tree(app: &tauri::AppHandle, path: &str) {
+    if let Some(trees) = app.try_state::<TreeIndexes>() && let Ok(mut indexes) = trees.0.lock() {
+        indexes.remove(path);
+    }
+}
 use tauri::{Manager, State};
 use tokio::sync::RwLock;
 
 #[tauri::command]
 pub async fn search_codebase(
-    indexer: State<'_, Arc<CodeIndexer>>,
+    app: tauri::AppHandle,
+    project_path: Option<String>,
     query: String,
     max_results: Option<usize>,
 ) -> Result<Vec<SearchResult>, String> {
     log::info!("Searching codebase for: {}", query);
     let max = max_results.unwrap_or(10);
-    indexer.search(&query, max).await
+    scoped_index(&app, project_path.as_deref()).ok_or("索引不可用")?.search(&query, max).await
 }
 
 /// Rebuild the code index.
@@ -54,6 +74,12 @@ pub async fn reindex_project(
         }
     };
 
+    if super::worktree::is_managed(Some(&target)) {
+        let local = scoped_index(&app, Some(&target)).ok_or("工作树索引不可用")?;
+        local.clear().await;
+        let (files, chunks) = local.index_project(&target).await?;
+        return Ok(format!("工作树索引已更新：{files} 个文件，{chunks} 个片段"));
+    }
     log::info!("Reindexing project: {}", target);
     indexer.clear().await;
     let (files, chunks) = indexer.index_project(&target).await?;

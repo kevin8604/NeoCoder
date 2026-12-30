@@ -45,6 +45,7 @@
     - [invoke 命令（请求/响应）](#invoke-命令请求响应)
     - [Tauri Events（推送）](#tauri-events推送)
   - [7. 数据流与关键路径](#7-数据流与关键路径)
+    - [任务调度与验证](#任务调度与验证)
     - [Agent 消息完整流程](#agent-消息完整流程)
   - [8. 安全机制](#8-安全机制)
     - [多层安全防护](#多层安全防护)
@@ -152,7 +153,7 @@ NeoCoder/
 │   │   ├── completion/               # 代码补全
 │   │   │   ├── mod.rs                # FIM 补全核心
 │   │   │   └── multi_file.rs         # 多文件上下文采集
-│   │   ├── config/mod.rs             # 配置管理（XOR 加密 API Key）
+│   │   ├── config/mod.rs             # 配置管理（API Key 混淆）
 │   │   ├── fs_watcher/mod.rs         # 文件系统监听
 │   │   ├── llm/mod.rs                # LLM API 通信（多 Provider）
 │   │   ├── logging/mod.rs            # 双输出日志系统
@@ -543,13 +544,17 @@ Agent Loop → ToolExecutor → McpToolBridge → McpClient ──stdin──►
 
 ### 4.18 沙箱安全 ([sandbox/mod.rs](src-tauri/src/sandbox/mod.rs))
 
-三种沙箱模式：
+Agent 工具权限有五种模式。下表概括默认路径范围。配置中的禁止路径、额外允许路径和确认规则也会影响最终判断。
 
 | 模式 | 读权限 | 写权限 |
 |------|--------|--------|
-| `Strict` | 仅项目路径 + allowed_paths | 仅项目路径 |
-| `Permissive` | 无限制 | 仅项目路径 |
+| `Readonly` | 当前项目内符合规则的文件 | 禁止 |
+| `Workspace` | 当前项目内符合规则的文件 | 仅允许写入和编辑符合规则的项目文件 |
+| `Strict` | 项目和额外允许目录，未配置根目录时允许读取 | 仅允许目录 |
+| `Permissive` | 允许读取，受禁止路径约束 | 仅允许目录 |
 | `Disabled` | 无限制 | 无限制 |
+
+受限模式（Readonly 和 Workspace）在工具暴露、执行前与工具执行器中实施检查，禁止 Agent 调用终端、网络工具、MCP 和子任务委派。权限试算使用设置表单中的规则，保存后的策略适用于新任务。手动终端和模型请求独立于 Agent 工具权限。详见[权限配置](docs/preview-and-permissions.md#权限配置)。
 
 **`SandboxChecker` 提供：**
 - 路径检查（读/写分离，blocked_paths 最高优先级）
@@ -619,7 +624,7 @@ pub struct AppSettings {
 }
 ```
 
-**API Key 加密：** XOR 混淆 + hex 编码，`#[serde(skip_serializing)]` 阻止明文落盘
+主 API Key 在本地配置中使用可逆的 XOR 混淆及十六进制编码。请限制配置文件的访问权限，避免将它提交到仓库。
 
 ### 4.23 日志系统 ([logging/mod.rs](src-tauri/src/logging/mod.rs))
 
@@ -655,25 +660,16 @@ pub struct AppSettings {
 ### 5.1 入口与根组件
 
 **[App.tsx](src/App.tsx)** — 根组件，管理全局状态：
-- `activeView` — `editor` / `chat` / `settings` / `search` / `cloud` / `terminal` / `graph` / `memory` / `insights` / `checkpoints` / `timeline`
-- `projectPath` / `openFiles` / `activeFile`
-- `completionId` / `completionText` — 补全状态
-- `showOutline` / `outlineSymbols` — 大纲面板
+- `activeView` 控制对话、编辑器、审查及预览等侧板，终端通过 `showTerminal` 独立控制。
+- `scope` 绑定当前会话及工作树。编辑器、文件树、预览和终端使用该任务的工作目录。
+- 通过 React lazy 和 Suspense 按需加载编辑器、依赖图、评测和预览。切换会话时保留运行状态和草稿，历史消息按页显示。
 
-**布局结构：**
-```
-┌──────────────────────────────────────────────────┐
-│ [Explorer] [Editor Tabs]        [🔍Find] [📑Outline] │
-├────────────┬──────────────────┬──────────────────┤
-│ File       │ CodeEditor       │ Side Panel       │
-│ Explorer   │                  │ (Chat/Search/    │
-│            │                  │  Settings)       │
-├────────────┴──────────────────┴──────────────────┤
-│ Terminal Panel (xterm.js PTY)                    │
-├──────────────────────────────────────────────────┤
-│ StatusBar [Explorer|Files|...|Cloud|Chat|LLM|Settings] │
-└──────────────────────────────────────────────────┘
-```
+| 工作区 | 实现 | 生命周期 |
+| --- | --- | --- |
+| 任务与会话 | [TaskWorkspace](src/components/TaskWorkspace.tsx)、[sessionRuntime](src/components/sessionRuntime.ts) | 共享事件监听器按会话分派消息，最近会话缓存仅释放可恢复的未修改历史 |
+| 调度 | [taskQueue](src/components/taskQueue.ts)、[queueStore](src/components/queueStore.ts) | IndexedDB 持久化任务与请求参数，先记录运行状态再启动任务 |
+| 变更交付 | [DeliveryPanel](src/components/DeliveryPanel.tsx)、[worktree](src-tauri/src/commands/worktree.rs) | 绑定工作树，处理差异、审查、冲突、远端 PR 和 CI |
+| 开发预览 | [PreviewPanel](src/components/PreviewPanel.tsx)、[preview.rs](src-tauri/src/commands/preview.rs) | 临时浏览器接收受限操作，回传截图与诊断。切换工作区时释放对应资源 |
 
 ### 5.2 核心组件
 
@@ -754,6 +750,13 @@ pub struct AppSettings {
 
 ## 7. 数据流与关键路径
 
+### 任务调度与验证
+
+1. 队列根据依赖、优先级和目录占用选择任务。前端切换会话不影响正在执行的请求。
+2. [自主任务](src-tauri/src/agent/autonomy.rs)按需构造上下文，并可并行请求只读规划和验收分析。主 Agent 负责实施，子 Agent 完成时向父任务返回结果。
+3. 启用验证后，主 Agent 在完成前执行所选命令。失败诊断进入修复循环，重复错误或预算耗尽时停止。验证失败不会触发队列的网络错误重试。
+4. 独立的 [headless](headless/src/lib.rs) 包提供无工具模型调用和评分，供 CLI 与[桌面真实评估](src-tauri/src/commands/eval/live.rs)共用。模拟评测保持独立。
+
 ### Agent 消息完整流程
 
 ```
@@ -791,7 +794,7 @@ pub struct AppSettings {
 | **Hook** | `ConfirmHook` | 危险操作前端确认（60s 超时自动拒绝） |
 | **Hook** | `SensitiveDataFilterHook` | 工具输出中的 API Key 自动脱敏 |
 | **终端** | `is_dangerous()` | 拦截 `rm -rf /`、`format`、`curl\|sh` 等 |
-| **API Key** | XOR + skip_serializing | 运行时明文不落盘，持久化加密 |
+| **API Key** | XOR + skip_serializing | 本地配置使用可逆混淆 |
 | **工具超时** | 2 分钟硬限制 | `tokio::time::timeout` 防止工具挂起 |
 | **循环检测** | 4 策略 + 2 级裁决 | 防止 Agent 无限循环 |
 | **API 上限** | `max_api_calls_per_session` | 限制单会话 API 调用次数 |
@@ -799,6 +802,23 @@ pub struct AppSettings {
 ---
 
 ## 9. 测试覆盖
+
+在仓库根目录执行以下命令。前端使用 Node.js 24，桌面端需要 Rust stable 和 Tauri 系统依赖。入口体积检查读取生产构建生成的 `dist/index.html`。
+
+```sh
+npm ci
+npm test
+npm run build
+npm run check:bundle
+cargo test --locked -p neocoder-headless
+cargo test --locked -p neocoder-tauri --lib
+```
+
+真实浏览器测试默认跳过。安装 Chrome、Edge 或 Chromium 后，可单独运行以下命令。测试启动回环 HTTP 服务，验证截图、元素选择、点击、异常采集、视口切换、刷新和临时目录清理。
+
+```sh
+cargo test --locked -p neocoder-tauri --lib commands::preview::tests::browser_smoke -- --ignored
+```
 
 | 模块 | 覆盖范围 |
 |------|---------|

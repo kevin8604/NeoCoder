@@ -28,7 +28,7 @@ export default function SearchPanel({ projectPath, onFileSelect }: SearchPanelPr
     setSearching(true);
     setStatusMessage("");
     try {
-      const res = await searchCodebase(q, 20);
+      const res = await searchCodebase(q, 20, projectPath);
       setResults(res || []);
       setHasSearched(true);
       if (res?.length === 0) {
@@ -38,7 +38,7 @@ export default function SearchPanel({ projectPath, onFileSelect }: SearchPanelPr
       setStatusMessage("Search failed. Is the backend running?");
     }
     setSearching(false);
-  }, [query]);
+  }, [query, projectPath]);
 
   const handleReindex = useCallback(async () => {
     setReindexing(true);

@@ -1,3 +1,4 @@
+import LiveEval from "./LiveEval";
 import { useState, useEffect, useCallback } from "react";
 import {
   listEvalFixtures,
@@ -130,7 +131,7 @@ export default function EvalPanel() {
     <div className="eval-panel">
       <div className="eval-header">
         <span className="eval-title">
-          <FlaskConical size={15} /> Agent Evals
+          <FlaskConical size={15} /> 模拟评测
         </span>
         <div className="eval-header-actions">
           <button
@@ -171,6 +172,7 @@ export default function EvalPanel() {
         </div>
       </div>
 
+      <LiveEval blocked={running || tuning || applying}/>
       {totalRun > 0 && (
         <div className="eval-summary">
           <span className={`eval-score ${passedCount === totalRun ? "all-pass" : "has-fail"}`}>

@@ -14,6 +14,8 @@ pub enum SandboxMode {
     /// Only project paths + allowed_paths; writes require path check
     #[default]
     Strict,
+    Readonly,
+    Workspace,
     /// Reads allowed anywhere; writes restricted to project paths
     Permissive,
     /// No sandboxing (current behaviour)
@@ -120,6 +122,106 @@ impl SandboxChecker {
         }
     }
 
+    pub fn restricted(&self) -> bool {
+        matches!(
+            self.config.mode,
+            SandboxMode::Readonly | SandboxMode::Workspace
+        )
+    }
+
+    pub fn allows_tool(&self, name: &str) -> bool {
+        !self.restricted()
+            || matches!(name, "read_file" | "ask_user_question" | "todo_write")
+            || (self.config.mode == SandboxMode::Workspace && matches!(name, "write_file" | "edit"))
+    }
+
+    /// Validate before snapshots, dispatch, parallel execution and retries.
+    pub fn authorize_tool(
+        &self,
+        name: &str,
+        args: &serde_json::Value,
+        root: Option<&str>,
+    ) -> Result<(), String> {
+        if !self.restricted() {
+            return Ok(());
+        }
+        if !self.allows_tool(name) {
+            self.record_audit("deny", "agent_tool", name, "restricted tool policy");
+            return Err(format!("当前权限策略禁止工具 {name}"));
+        }
+        if matches!(name, "read_file" | "write_file" | "edit") {
+            let key = if name == "edit" { "file_path" } else { "path" };
+            let raw = args[key]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .ok_or("缺少文件路径")?;
+            let path = crate::fs_service::FileService::resolve(root, raw);
+            self.check_path(&path, root, name != "read_file")?;
+            if path.exists() {
+                self.check_file_size(&path)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn scoped_path(
+        &self,
+        path: &Path,
+        project: Option<&str>,
+        write: bool,
+    ) -> Result<PathBuf, String> {
+        if write && self.config.mode == SandboxMode::Readonly {
+            return Err("只读模式禁止写入".into());
+        }
+        let root = Path::new(project.ok_or("请先打开项目")?)
+            .canonicalize()
+            .map_err(|_| "项目目录无效")?;
+        if !root.is_dir()
+            || path
+                .components()
+                .any(|p| matches!(p, std::path::Component::ParentDir))
+        {
+            return Err("非法项目路径".into());
+        }
+        let path = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            root.join(path)
+        };
+        let canonical = self.canonicalize_safe(&path);
+        let relative = canonical
+            .strip_prefix(&root)
+            .map_err(|_| "路径超出当前工作区")?;
+        if relative.components().any(|part| {
+            let name = part.as_os_str().to_string_lossy().to_lowercase();
+            name.starts_with(".env")
+                || name.contains(':')
+                || name.ends_with([' ', '.'])
+                || matches!(
+                    name.as_str(),
+                    ".git"
+                        | ".ssh"
+                        | ".aws"
+                        | ".neocoder"
+                        | ".npmrc"
+                        | ".netrc"
+                        | "id_rsa"
+                        | "id_ed25519"
+                        | "credentials"
+                        | "credentials.json"
+                )
+                || [".pem", ".p12", ".key", ".pfx"]
+                    .iter()
+                    .any(|s| name.ends_with(s))
+        }) || path
+            .ancestors()
+            .any(|p| p.symlink_metadata().is_ok_and(|m| m.is_symlink()))
+        {
+            return Err("受保护文件或符号链接".into());
+        }
+        Ok(canonical)
+    }
+
     // ── Path checking ──
 
     /// Validate that a path is within allowed boundaries.
@@ -137,7 +239,14 @@ impl SandboxChecker {
 
         // Canonicalize the target path for comparison
         // If the path doesn't exist yet (for writes), canonicalize the parent
-        let canonical = self.canonicalize_safe(path);
+        let canonical = if self.restricted() {
+            self.scoped_path(path, project_path, is_write)
+                .inspect_err(|e| {
+                    self.record_audit("deny", "path_check", &path.display().to_string(), e)
+                })?
+        } else {
+            self.canonicalize_safe(path)
+        };
 
         // Check blocked_paths (highest priority)
         for blocked in &self.config.blocked_paths {
@@ -154,31 +263,8 @@ impl SandboxChecker {
         }
 
         // Check auto_allow_paths (bypass all sandbox checks)
-        for allowed in &self.config.permissions.auto_allow_paths {
-            let allowed_canonical = self.canonicalize_safe(Path::new(allowed));
-            if canonical.starts_with(&allowed_canonical) {
-                return Ok(canonical);
-            }
-        }
-
-        // Check confirm_write_paths (require user confirmation)
-        if is_write {
-            for confirm in &self.config.permissions.confirm_write_paths {
-                let confirm_canonical = self.canonicalize_safe(Path::new(confirm));
-                if canonical.starts_with(&confirm_canonical) {
-                    let reason = format!(
-                        "Path '{}' requires user confirmation before writing",
-                        path.display()
-                    );
-                    self.record_audit(
-                        "confirm",
-                        "path_check",
-                        &path.display().to_string(),
-                        &reason,
-                    );
-                    return Err(format!("[CONFIRM_REQUIRED] {}", reason));
-                }
-            }
+        if self.path_is_auto_allowed(&canonical) {
+            return Ok(canonical);
         }
 
         // Build list of allowed roots
@@ -202,7 +288,7 @@ impl SandboxChecker {
         }
 
         match self.config.mode {
-            SandboxMode::Strict => {
+            SandboxMode::Strict | SandboxMode::Readonly | SandboxMode::Workspace => {
                 // Path must be under one of the allowed roots
                 if allowed_roots.is_empty() {
                     // No project path and no allowed paths — block writes, but allow reads.
@@ -259,6 +345,58 @@ impl SandboxChecker {
             }
             SandboxMode::Disabled => Ok(canonical),
         }
+    }
+
+    /// Return a confirmation reason without weakening the hard sandbox boundary.
+    /// Hard denials are left to `check_path`; only otherwise-allowed writes can prompt.
+    pub fn requires_path_confirmation(
+        &self,
+        path: &Path,
+        project_path: Option<&str>,
+    ) -> Option<String> {
+        let resolved_path;
+        let path = if let Some(project_path) = project_path
+            && !path.is_absolute()
+        {
+            resolved_path = PathBuf::from(project_path).join(path);
+            resolved_path.as_path()
+        } else {
+            path
+        };
+        if self.check_path(path, project_path, true).is_err()
+            || self.config.mode == SandboxMode::Disabled
+        {
+            return None;
+        }
+
+        let canonical = self.canonicalize_safe(path);
+        if self.path_is_auto_allowed(&canonical) {
+            return None;
+        }
+        self.config
+            .permissions
+            .confirm_write_paths
+            .iter()
+            .find_map(|raw| {
+                let root = self.canonicalize_safe(Path::new(raw));
+                canonical.starts_with(root).then(|| {
+                    format!(
+                        "Path '{}' requires user confirmation before writing",
+                        path.display()
+                    )
+                })
+            })
+    }
+
+    fn path_is_auto_allowed(&self, canonical: &Path) -> bool {
+        self.config
+            .permissions
+            .auto_allow_paths
+            .iter()
+            .any(|allowed| {
+                let root = self.canonicalize_safe(Path::new(allowed));
+                canonical.starts_with(root)
+            })
     }
 
     /// Safely canonicalize a path. If the path doesn't exist, canonicalize
@@ -331,13 +469,15 @@ impl SandboxChecker {
     /// Check if a terminal command is allowed.
     /// Merges built-in dangerous command detection with user-configured blocked commands.
     pub fn check_command(&self, cmd: &str) -> Result<(), String> {
+        if self.restricted() {
+            self.record_audit("deny", "command", "[redacted]", "restricted tool policy");
+            return Err("当前模式禁止 Agent 执行命令".into());
+        }
         let lower = cmd.to_lowercase();
 
         // Check auto_allow_commands (bypass all checks)
-        for allowed in &self.config.permissions.auto_allow_commands {
-            if lower.contains(&allowed.to_lowercase()) {
-                return Ok(());
-            }
+        if self.command_is_auto_allowed(&lower) {
+            return Ok(());
         }
 
         // Check built-in dangerous patterns (always enforced)
@@ -360,22 +500,47 @@ impl SandboxChecker {
             }
         }
 
-        // Check confirm_commands (require user confirmation)
-        for confirm in &self.config.permissions.confirm_commands {
-            if lower.contains(&confirm.to_lowercase()) {
-                let reason = format!("Command matches confirm pattern: '{}'", confirm);
-                self.record_audit("confirm", "command", cmd, &reason);
-                return Err(format!("[CONFIRM_REQUIRED] {}", reason));
-            }
+        Ok(())
+    }
+
+    /// Return a confirmation reason without weakening the hard command boundary.
+    /// Hard denials are left to `check_command`; only otherwise-allowed commands can prompt.
+    pub fn requires_command_confirmation(&self, command: &str) -> Option<String> {
+        if self.check_command(command).is_err() || self.config.mode == SandboxMode::Disabled {
+            return None;
         }
 
-        Ok(())
+        let lower = command.to_lowercase();
+        if self.command_is_auto_allowed(&lower) {
+            return None;
+        }
+        self.config
+            .permissions
+            .confirm_commands
+            .iter()
+            .find_map(|raw| {
+                lower
+                    .contains(&raw.to_lowercase())
+                    .then(|| format!("Command matches confirm pattern: '{}'", raw))
+            })
+    }
+
+    fn command_is_auto_allowed(&self, lower_command: &str) -> bool {
+        self.config
+            .permissions
+            .auto_allow_commands
+            .iter()
+            .any(|allowed| lower_command.contains(&allowed.to_lowercase()))
     }
 
     // ── URL checking ──
 
     /// Check if a URL is allowed (SSRF protection + domain whitelist).
     pub fn check_url(&self, url: &str) -> Result<(), String> {
+        if self.restricted() {
+            self.record_audit("deny", "url", "[redacted]", "restricted tool policy");
+            return Err("当前模式禁止 Agent 联网工具".into());
+        }
         // Parse URL to extract host
         let host = extract_host(url);
 

@@ -1,3 +1,3 @@
 [workspace]
-members = ["src-tauri", "loom-tests"]
+members = ["src-tauri", "loom-tests", "headless"]
 resolver = "2"

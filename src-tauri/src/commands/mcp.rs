@@ -133,15 +133,20 @@ pub async fn disconnect_mcp_server(
     mcp_tools_state: State<'_, Arc<std::sync::Mutex<Vec<ToolDefinition>>>>,
     server_name: String,
 ) -> Result<usize, String> {
-    let removed = mcp_registry.disconnect(&server_name).await?;
+    // A saved server may be offline, e.g. when it failed to start on launch.
+    let removed = if mcp_registry.is_connected(&server_name).await {
+        mcp_registry.disconnect(&server_name).await?
+    } else {
+        0
+    };
 
     // Update config file
     let config_path = app.path().app_config_dir().map_err(|e| e.to_string())?;
     let servers_path = config_path.join("mcp_servers.json");
 
     if servers_path.exists() {
-        let content = std::fs::read_to_string(&servers_path).unwrap_or_default();
-        let configs: Vec<McpServerConfig> = serde_json::from_str(&content).unwrap_or_default();
+        let content = std::fs::read_to_string(&servers_path).map_err(|e| e.to_string())?;
+        let configs: Vec<McpServerConfig> = serde_json::from_str(&content).map_err(|e| e.to_string())?;
         let updated: Vec<_> = configs
             .into_iter()
             .filter(|c| c.name != server_name)

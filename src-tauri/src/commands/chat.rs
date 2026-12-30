@@ -8,15 +8,163 @@ use crate::agent::definition::AgentRegistry;
 use crate::chat::{CHAT_SYSTEM_PROMPT, ChatEvent, ChatMode, ConversationMemory};
 use crate::config::AppSettings;
 use crate::llm::{self, ChatMessage as LlmMessage, ChatRequestParams};
-use crate::rag::CodeIndexer;
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use tauri::{Emitter, Manager, State};
 use tokio::sync::RwLock;
 
 /// Store active Agent cancellation flags, keyed by session_id
 pub type AgentCancelMap = Arc<std::sync::Mutex<HashMap<String, Arc<AtomicBool>>>>;
+
+/// Authoritative worker lifecycle and rewind reservation state. Cancellation
+/// flags are deliberately not used here: the cancel button clears its flag
+/// before the worker has finished persisting its final message.
+#[derive(Default)]
+pub struct RunningAgentSessions {
+    sessions: Mutex<HashMap<String, SessionActivity>>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct SessionActivity {
+    running: bool,
+    rewinding: bool,
+}
+
+enum ActivityGuardKind {
+    Run,
+    Rewind,
+}
+
+pub struct RunningSessionGuard {
+    activity: Arc<RunningAgentSessions>,
+    session_id: String,
+    kind: ActivityGuardKind,
+}
+
+impl RunningAgentSessions {
+    /// Registration and rejection of a rewind reservation happen under the same
+    /// mutex, closing the check-then-spawn race.
+    pub fn begin_run(self: &Arc<Self>, session_id: &str) -> Result<RunningSessionGuard, String> {
+        let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let state = sessions.entry(session_id.to_string()).or_default();
+        if state.running || state.rewinding {
+            return Err("会话正在运行或正在回退，请等待当前操作完成".to_string());
+        }
+        state.running = true;
+        Ok(RunningSessionGuard {
+            activity: self.clone(),
+            session_id: session_id.to_string(),
+            kind: ActivityGuardKind::Run,
+        })
+    }
+
+    /// Code rewind may overlap an existing worker, but reserves the session so
+    /// no new worker can register until its file restore is finished.
+    pub fn begin_rewind(
+        self: &Arc<Self>,
+        session_id: &str,
+        allow_running: bool,
+    ) -> Result<RunningSessionGuard, String> {
+        let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let state = sessions.entry(session_id.to_string()).or_default();
+        if state.rewinding {
+            return Err("会话正在回退，请等待当前操作完成".to_string());
+        }
+        if state.running && !allow_running {
+            return Err("会话仍在运行，完成或取消后才能回退对话".to_string());
+        }
+        state.rewinding = true;
+        Ok(RunningSessionGuard {
+            activity: self.clone(),
+            session_id: session_id.to_string(),
+            kind: ActivityGuardKind::Rewind,
+        })
+    }
+}
+
+/// Reconcile the desktop queue with workers that outlive a WebView reload.
+#[tauri::command]
+pub fn active_task_sessions(activity: State<'_, Arc<RunningAgentSessions>>) -> Vec<String> {
+    activity.active_ids()
+}
+
+impl RunningAgentSessions {
+    fn active_ids(&self) -> Vec<String> {
+        let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        sessions.iter().filter(|(_, state)| state.running).map(|(id, _)| id.clone()).collect()
+    }
+}
+
+impl Drop for RunningSessionGuard {
+    fn drop(&mut self) {
+        let mut sessions = self
+            .activity
+            .sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(state) = sessions.get_mut(&self.session_id) else {
+            return;
+        };
+        match self.kind {
+            ActivityGuardKind::Run if !state.rewinding => {
+                sessions.remove(&self.session_id);
+            }
+            ActivityGuardKind::Run => state.running = false,
+            ActivityGuardKind::Rewind => {
+                state.rewinding = false;
+                if !state.running {
+                    sessions.remove(&self.session_id);
+                }
+            }
+        }
+    }
+}
+
+pub(crate) async fn persisted_message_count(
+    memory: &Arc<RwLock<ConversationMemory>>,
+    session_id: &str,
+) -> Option<usize> {
+    let manager = {
+        let memory = memory.read().await;
+        memory.memory_manager()
+    };
+    manager
+        .load_all_messages(session_id)
+        .map(|messages| messages.len())
+        .ok()
+}
+
+fn begin_session_run(
+    app: &tauri::AppHandle,
+    session_id: &str,
+) -> Result<Option<RunningSessionGuard>, String> {
+    app.try_state::<Arc<RunningAgentSessions>>()
+        .map(|activity| activity.inner().begin_run(session_id))
+        .transpose()
+}
+
+/// Aborting the outer worker must not leave its panic-catching inner Agent
+/// task running after the activity guard has been released.
+struct AbortOnDrop(Option<tokio::task::JoinHandle<Result<String, String>>>);
+
+impl AbortOnDrop {
+    async fn wait(&mut self) -> Result<Result<String, String>, tokio::task::JoinError> {
+        self.0.as_mut().expect("inner Agent handle").await
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        if let Some(handle) = &self.0 {
+            handle.abort();
+        }
+    }
+}
 
 /// Store file snapshots for undo mechanism, keyed by session_id -> (file_path -> original_content)
 pub type FileSnapshotStore = Arc<std::sync::Mutex<HashMap<String, HashMap<String, String>>>>;
@@ -46,6 +194,19 @@ pub struct ChatState {
     /// 会话级 Plan 模式开关：`set_plan_mode` 写入，`send_message` 未显式传
     /// plan_mode 参数时回退查询（显式参数优先）。
     pub plan_mode_sessions: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    /// 会话级运行参数覆盖（`/model`、`/effort` 写入）。只影响本会话的
+    /// settings 快照，不落盘、不改全局配置——切会话即失效。
+    pub session_overrides:
+        Arc<std::sync::Mutex<std::collections::HashMap<String, SessionOverrides>>>,
+}
+
+/// Per-session overrides applied to the settings snapshot before dispatch.
+/// `effort` stores the canonical level name so it round-trips through
+/// `Effort::parse` and cannot silently mean something else.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct SessionOverrides {
+    pub model: Option<String>,
+    pub effort: Option<String>,
 }
 
 /// Sanitize conversation messages for LLM API compatibility.
@@ -146,11 +307,43 @@ pub async fn send_message(
     images: Option<Vec<String>>,
     // Directory paths to expand as context (all source files inside)
     context_folders: Option<Vec<String>>,
+    autonomy: Option<agent::autonomy::Options>,
     settings: State<'_, Arc<RwLock<AppSettings>>>,
     chat_state: State<'_, ChatState>,
 ) -> Result<String, String> {
+    let activity_guard = begin_session_run(&app, &session_id)?;
+    let project_path = super::worktree::bound_path(&app, &session_id, project_path).await?;
+    if let Some(options) = &autonomy {
+        if !matches!(mode, ChatMode::Agent) { return Err("自主任务仅支持 Agent 模式".into()); }
+        options.validate(project_path.as_deref())?;
+    }
+    let index = super::search::scoped_index(&app, project_path.as_deref());
     let memory = chat_state.memory.read().await;
-    let settings = settings.read().await;
+    // Own the snapshot: `/model` and `/effort` patch fields per session, and a
+    // lock guard cannot be mutated. Nothing below writes settings back.
+    let mut settings = settings.read().await.clone();
+    crate::commands::slash::apply_session_overrides(&chat_state, &session_id, &mut settings);
+
+    let policy = crate::sandbox::SandboxChecker::new(settings.sandbox.clone(), None);
+    if policy.restricted() && matches!(mode, ChatMode::Agent) {
+        if context_folders.as_ref().is_some_and(|f| !f.is_empty())
+            || message.contains("@codebase")
+            || message.contains("#codebase")
+        {
+            return Err("受限模式请逐个指定项目文件，不能批量注入目录或全库索引".into());
+        }
+        for file in context_files.iter().flatten() {
+            let (path, _) = parse_context_file_ref(file);
+            if !std::path::Path::new(path).is_absolute() {
+                return Err("请选择项目内的文件".into());
+            }
+            policy.authorize_tool(
+                "read_file",
+                &serde_json::json!({"path":path}),
+                project_path.as_deref(),
+            )?;
+        }
+    }
 
     // Plan 模式：显式传参优先，否则回退到会话级开关（set_plan_mode 写入）
     let plan_mode = plan_mode.or_else(|| {
@@ -495,8 +688,7 @@ pub async fn send_message(
     // 前端 @codebase 提及触发：检索整个代码库并注入最相关片段。
     // 放在 is_agent 块之前，使 Ask/Edit 模式也获得同样的 RAG 上下文。
     let has_codebase = message.contains("#codebase") || message.contains("@codebase");
-    if has_codebase && let Some(indexer) = app.try_state::<Arc<CodeIndexer>>() {
-        let indexer = indexer.inner().clone();
+    if has_codebase && let Some(indexer) = &index {
         // Extract the actual query (remove markers)
         let query = message
             .replace("#codebase", "")
@@ -587,6 +779,8 @@ pub async fn send_message(
         let agent_memory_context = memory.memory_manager().inject_memory_context();
         drop(memory);
 
+        // Register before persisting the user message. A rejected registration
+        // therefore cannot leave an orphan message behind.
         // Persist user message immediately (survives refresh/restart)
         let user_msg_for_storage = message.clone();
         let memory_arc = chat_state.memory.clone();
@@ -604,13 +798,12 @@ pub async fn send_message(
         }
 
         // ── 智能上下文注入：Agent 模式自动检索相关文件 ──
-        if !has_codebase
+        if !policy.restricted() && autonomy.is_none() && !has_codebase
             && let Some(ref ctx_files) = context_files
             && ctx_files.is_empty()
         {
             // No explicit context files — auto-inject relevant files from index
-            if let Some(indexer) = app.try_state::<Arc<CodeIndexer>>() {
-                let indexer = indexer.inner().clone();
+            if let Some(indexer) = &index {
                 if let Ok(results) = indexer.hybrid_search(&message, 3).await
                     && !results.is_empty()
                 {
@@ -682,6 +875,8 @@ pub async fn send_message(
             plan_mode,
             settings_snapshot,
             agent_memory_context,
+            autonomy,
+            activity_guard,
         )
         .await;
     }
@@ -690,6 +885,8 @@ pub async fn send_message(
 
     // Drop read locks before acquiring write lock
     drop(memory);
+    // Ask/Edit uses a separate streaming worker; register it before the user
+    // message is persisted and keep the guard until its final event is emitted.
     // Persist user message to disk (survives refresh/restart)
     let memory_arc = chat_state.memory.clone();
     {
@@ -751,12 +948,17 @@ pub async fn send_message(
         thinking_budget: settings.thinking_budget,
     };
 
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let flags = app.state::<AgentCancelMap>().inner().clone();
+    flags.lock().map_err(|e| e.to_string())?.insert(session_id.clone(), cancelled.clone());
     // Shared accumulator for the full response text
     let full_text: Arc<std::sync::Mutex<String>> = Arc::new(std::sync::Mutex::new(String::new()));
     let memory_for_stream = memory_arc.clone();
 
-    // Spawn background task to stream the response
+    // Spawn background task to stream the response. The RAII guard remains in
+    // the worker through assistant persistence and the Finished/Error event.
     tokio::spawn(async move {
+        let _activity_guard = activity_guard;
         let full_text_inner = full_text.clone();
         let result = llm::stream_chat(
             &provider,
@@ -778,9 +980,16 @@ pub async fn send_message(
                 );
                 Ok(())
             },
-            None,
+            Some(cancelled.clone()),
         )
         .await;
+        if let Ok(mut map) = flags.lock() { map.remove(&session_id_clone); }
+        if cancelled.load(Ordering::SeqCst) {
+            let _ = app_clone.emit("chat-event", ChatEvent::Cancelled {
+                session_id: session_id_clone, agent_id: None,
+            });
+            return;
+        }
 
         match result {
             Ok(()) => {
@@ -862,7 +1071,15 @@ pub(crate) async fn spawn_agent_pipeline(
     plan_mode: Option<bool>,
     settings: AppSettings,
     agent_memory_context: String,
+    autonomy: Option<agent::autonomy::Options>,
+    activity_guard: Option<RunningSessionGuard>,
 ) -> Result<String, String> {
+    // New Agent sends register before their user message; resume/reset callers
+    // register here before spawning. The guard lives in the outer worker.
+    let activity_guard = match activity_guard {
+        Some(guard) => Some(guard),
+        None => begin_session_run(&app, &session_id)?,
+    };
     let provider = settings.llm_provider.clone();
     let api_key = settings.api_key.clone();
     let chat_model = settings.chat_model.clone();
@@ -955,6 +1172,7 @@ pub(crate) async fn spawn_agent_pipeline(
     let is_plan_mode = plan_mode.unwrap_or(false);
 
     tokio::spawn(async move {
+        let _activity_guard = activity_guard;
         log::info!(
             "[Agent] Spawn started for session '{}', agent '{}' (plan_mode={})",
             session_id,
@@ -975,7 +1193,7 @@ pub(crate) async fn spawn_agent_pipeline(
         let cancel_flag2 = cancel_flag.clone();
         let agent_def_cloned2 = agent_def_cloned.clone();
         let agent_memory_context2 = agent_memory_context.clone();
-        let agent_handle = tokio::spawn(async move {
+        let mut agent_task = AbortOnDrop(Some(tokio::spawn(async move {
             agent::run_agent(
                 &app2,
                 &session_id2,
@@ -990,11 +1208,12 @@ pub(crate) async fn spawn_agent_pipeline(
                 agent_def_cloned2.as_ref(),
                 is_plan_mode,
                 Some(agent_memory_context2.clone()),
+                autonomy,
             )
             .await
-        });
+        })));
 
-        let result = match agent_handle.await {
+        let result = match agent_task.wait().await {
             Ok(r) => r,
             Err(join_err) => {
                 // Extract panic message if available
@@ -1046,6 +1265,7 @@ pub(crate) async fn spawn_agent_pipeline(
                 return;
             }
         };
+        agent_task.disarm();
 
         // Cleanup cancel flag
         if let Some(cancel_map) = app.try_state::<AgentCancelMap>()
@@ -1141,6 +1361,7 @@ pub async fn resume_session(
     chat_state: State<'_, ChatState>,
     settings: State<'_, Arc<RwLock<AppSettings>>>,
 ) -> Result<String, String> {
+    let project_path = super::worktree::bound_path(&app, &session_id, project_path).await?;
     // Locate the agent log
     let config_dir = app
         .path()
@@ -1202,10 +1423,14 @@ pub async fn resume_session(
         tool_call_id: None,
     });
 
-    // Snapshot settings for the pipeline
-    let settings = settings.read().await;
-    let settings_snapshot = settings.clone();
-    drop(settings);
+    // Snapshot settings for the pipeline, with this session's /model /effort
+    // overrides applied (same rule as send_message: patch a fresh clone once).
+    let mut settings_snapshot = settings.read().await.clone();
+    crate::commands::slash::apply_session_overrides(
+        &chat_state,
+        &session_id,
+        &mut settings_snapshot,
+    );
 
     let memory = chat_state.memory.read().await;
     let agent_memory_context = memory.memory_manager().inject_memory_context();
@@ -1221,6 +1446,8 @@ pub async fn resume_session(
         None,
         settings_snapshot,
         agent_memory_context,
+        None,
+        None,
     )
     .await
 }
@@ -1299,19 +1526,15 @@ pub async fn cancel_agent(
     session_id: String,
     cancel_map: State<'_, AgentCancelMap>,
 ) -> Result<(), String> {
-    if let Ok(mut map) = cancel_map.lock()
-        && let Some(flag) = map.get(&session_id)
+    cancel_map.lock().map_err(|e| e.to_string())?
+        .get(&session_id).ok_or("任务尚未启动或已经结束")?.store(true, Ordering::SeqCst);
+    if let Some(control) = app.try_state::<PauseControl>()
+        && let Ok(map) = control.lock()
+        && let Some((paused, notify)) = map.get(&session_id)
     {
-        flag.store(true, Ordering::SeqCst);
-        map.remove(&session_id);
+        paused.store(false, Ordering::SeqCst);
+        notify.notify_one();
     }
-    let _ = app.emit(
-        "chat-event",
-        ChatEvent::Cancelled {
-            session_id,
-            agent_id: None,
-        },
-    );
     Ok(())
 }
 
@@ -1696,11 +1919,14 @@ pub async fn fork_session(
 /// Restore a checkpoint by iteration number.
 #[tauri::command]
 pub async fn restore_checkpoint(
+    app: tauri::AppHandle,
     session_id: String,
     iteration: u32,
     project_path: Option<String>,
     store: State<'_, crate::agent::checkpoint::CheckpointStore>,
 ) -> Result<(), String> {
+    let _guard = begin_session_run(&app, &session_id)?;
+    let project_path = super::worktree::bound_path(&app, &session_id, project_path).await?;
     let checkpoint = {
         let store = store.lock().unwrap_or_else(|e| e.into_inner());
         store
@@ -1721,14 +1947,14 @@ pub async fn restore_checkpoint(
 /// commit). Returns an empty list when the checkpoint produced no changes.
 #[tauri::command]
 pub async fn checkpoint_diff(
+    app: tauri::AppHandle,
     session_id: String,
     iteration: u32,
     project_path: Option<String>,
     store: State<'_, crate::agent::checkpoint::CheckpointStore>,
 ) -> Result<Vec<crate::chat::FileChange>, String> {
-    let work_dir = project_path
-        .filter(|p| !p.trim().is_empty())
-        .ok_or_else(|| "No project path provided".to_string())?;
+    let project_path = super::worktree::bound_path(&app, &session_id, project_path).await?;
+    let work_dir = project_path.ok_or_else(|| "No project path provided".to_string())?;
     let checkpoint = {
         let store = store.lock().unwrap_or_else(|e| e.into_inner());
         store
@@ -1737,55 +1963,71 @@ pub async fn checkpoint_diff(
             .cloned()
             .ok_or_else(|| format!("No checkpoint found for iteration {}", iteration))?
     };
+    checkpoint_diff_in_repo(&work_dir, &checkpoint).await
+}
+
+async fn checkpoint_diff_in_repo(
+    work_dir: &str,
+    checkpoint: &crate::agent::checkpoint::Checkpoint,
+) -> Result<Vec<crate::chat::FileChange>, String> {
+    let root = crate::agent::checkpoint::resolve_project_root(work_dir)?;
+    let canonical_project = root.to_str().ok_or("Project root is not valid UTF-8")?;
+    let files = crate::agent::checkpoint::normalize_checkpoint_paths_at(
+        Some(canonical_project),
+        &root,
+        &checkpoint.files,
+    )?;
     let hash = checkpoint.commit_hash.as_ref().ok_or_else(|| {
         "Checkpoint has no commit hash (project is not a git repository)".to_string()
     })?;
-
-    let files: Vec<&str> = checkpoint.files.iter().map(|s| s.as_str()).collect();
-    let mut cmd = tokio::process::Command::new("git");
-    cmd.arg("diff")
-        .arg(format!("{}^", hash))
-        .arg(hash)
-        .current_dir(&work_dir);
-    if !files.is_empty() {
-        cmd.arg("--").args(&files);
+    if files.is_empty() {
+        return Ok(Vec::new());
     }
-    let output = tokio::time::timeout(std::time::Duration::from_secs(15), cmd.output()).await;
 
-    let raw = match output {
-        Ok(Ok(out)) if out.status.success() => String::from_utf8_lossy(&out.stdout).to_string(),
-        _ => {
-            // Fallback: initial commit (no parent) — diff against the empty tree
-            let output = tokio::time::timeout(
-                std::time::Duration::from_secs(15),
-                tokio::process::Command::new("git")
-                    .arg("show")
-                    .arg(hash)
-                    .arg("--format=")
-                    .current_dir(&work_dir)
-                    .output(),
-            )
-            .await;
-            match output {
-                Ok(Ok(out)) if out.status.success() => {
-                    String::from_utf8_lossy(&out.stdout).to_string()
-                }
-                Ok(Ok(out)) => {
-                    return Err(format!(
-                        "git diff failed: {}",
-                        String::from_utf8_lossy(&out.stderr).trim()
-                    ));
-                }
-                Ok(Err(e)) => return Err(format!("Failed to execute git: {}", e)),
-                Err(_) => return Err("git diff timed out".to_string()),
-            }
+    let mut cmd = tokio::process::Command::new("git");
+    cmd.arg("--literal-pathspecs")
+        .arg("diff")
+        .arg(format!("{hash}^"))
+        .arg(hash)
+        .arg("--")
+        .args(&files)
+        .current_dir(&root);
+    let output = tokio::time::timeout(std::time::Duration::from_secs(15), cmd.output())
+        .await
+        .map_err(|_| "git diff timed out".to_string())?
+        .map_err(|e| format!("Failed to execute git diff: {e}"))?;
+
+    let raw = if output.status.success() {
+        String::from_utf8(output.stdout).map_err(|_| "git diff returned non-UTF-8 output")?
+    } else {
+        // Initial checkpoints have no parent; show their patch against empty.
+        let mut fallback = tokio::process::Command::new("git");
+        fallback
+            .arg("--literal-pathspecs")
+            .arg("show")
+            .arg(hash)
+            .arg("--format=")
+            .arg("--")
+            .args(&files)
+            .current_dir(&root);
+        let output = tokio::time::timeout(std::time::Duration::from_secs(15), fallback.output())
+            .await
+            .map_err(|_| "git show timed out".to_string())?
+            .map_err(|e| format!("Failed to execute git show: {e}"))?;
+        if !output.status.success() {
+            return Err(format!(
+                "git diff failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
         }
+        String::from_utf8(output.stdout).map_err(|_| "git show returned non-UTF-8 output")?
     };
 
     if raw.trim().is_empty() {
-        return Ok(Vec::new());
+        Ok(Vec::new())
+    } else {
+        Ok(parse_unified_diff(&raw))
     }
-    Ok(parse_unified_diff(&raw))
 }
 
 /// Parse git unified diff text into structured per-file changes.
@@ -1917,6 +2159,18 @@ pub async fn delete_branch(session_id: String, branch_id: String) -> Result<(), 
 #[cfg(test)]
 mod tests {
     use super::parse_context_file_ref;
+    use std::sync::Arc;
+    use tokio::sync::RwLock;
+
+    #[test]
+    fn active_workers_exclude_finished_and_rewind_only_sessions() {
+        let activity = std::sync::Arc::new(super::RunningAgentSessions::default());
+        let _rewind = activity.begin_rewind("rewind", false).unwrap();
+        let worker = activity.begin_run("running").unwrap();
+        assert_eq!(activity.active_ids(), vec!["running"]);
+        drop(worker);
+        assert!(activity.active_ids().is_empty());
+    }
 
     #[test]
     fn test_parse_unified_diff_basic() {
@@ -2013,5 +2267,152 @@ new file mode 100644
             ("docs/README.md:section", None)
         );
         assert_eq!(parse_context_file_ref("file.rs:"), ("file.rs:", None));
+    }
+
+    #[test]
+    fn parallel_tasks_reserve_only_their_own_session() {
+        let activity = std::sync::Arc::new(super::RunningAgentSessions::default());
+        let first = activity.begin_run("first").unwrap();
+        let second = activity.begin_run("second").unwrap();
+        assert!(activity.begin_run("first").is_err());
+        assert!(activity.begin_rewind("second", false).is_err());
+        drop(first);
+        let _next = activity.begin_run("first").unwrap();
+        assert!(activity.begin_run("second").is_err());
+        drop(second);
+        assert!(activity.begin_rewind("second", false).is_ok());
+    }
+
+    #[test]
+    fn activity_guard_rejects_rewind_reservations_and_cleans_up() {
+        let activity = std::sync::Arc::new(super::RunningAgentSessions::default());
+        let run = activity.begin_run("session").unwrap();
+        assert!(activity.begin_run("session").is_err());
+        assert!(activity.begin_rewind("session", false).is_err());
+        let code_rewind = activity.begin_rewind("session", true).unwrap();
+        assert!(activity.begin_run("session").is_err());
+        drop(code_rewind);
+        // Dropping a code reservation must not remove the existing worker.
+        assert!(activity.begin_rewind("session", false).is_err());
+        drop(run);
+        activity.begin_run("session").unwrap();
+    }
+
+    #[tokio::test]
+    async fn activity_guard_cleans_up_when_worker_is_cancelled() {
+        let activity = std::sync::Arc::new(super::RunningAgentSessions::default());
+        let worker_activity = activity.clone();
+        let worker = tokio::spawn(async move {
+            let _guard = worker_activity.begin_run("cancelled").unwrap();
+            std::future::pending::<()>().await;
+        });
+        tokio::task::yield_now().await;
+        worker.abort();
+        assert!(worker.await.unwrap_err().is_cancelled());
+        activity.begin_run("cancelled").unwrap();
+    }
+
+    #[test]
+    fn activity_guard_cleans_up_on_panic() {
+        let activity = std::sync::Arc::new(super::RunningAgentSessions::default());
+        let worker_activity = activity.clone();
+        let worker = std::thread::spawn(move || {
+            let _guard = worker_activity.begin_run("panicked").unwrap();
+            panic!("test worker panic");
+        });
+        assert!(worker.join().is_err());
+        activity.begin_run("panicked").unwrap();
+    }
+
+    #[test]
+    fn run_registration_and_rewind_reservation_are_atomic() {
+        for _ in 0..100 {
+            let activity = std::sync::Arc::new(super::RunningAgentSessions::default());
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(3));
+            let run_activity = activity.clone();
+            let run_barrier = barrier.clone();
+            let run = std::thread::spawn(move || {
+                run_barrier.wait();
+                run_activity.begin_run("race")
+            });
+            let rewind_activity = activity.clone();
+            let rewind_barrier = barrier.clone();
+            let rewind = std::thread::spawn(move || {
+                rewind_barrier.wait();
+                rewind_activity.begin_rewind("race", false)
+            });
+            barrier.wait();
+            let run = run.join().unwrap();
+            let rewind = rewind.join().unwrap();
+            assert_ne!(run.is_ok(), rewind.is_ok());
+        }
+    }
+
+    #[tokio::test]
+    async fn checkpoint_message_count_reads_persisted_messages() {
+        let dir = std::env::temp_dir().join(format!("neocoder-count-{}", uuid::Uuid::new_v4()));
+        let memory = Arc::new(RwLock::new(crate::chat::ConversationMemory::new(
+            dir.clone(),
+        )));
+        let session_id = "count-session";
+        for i in 0..3 {
+            memory.write().await.add_message(
+                session_id,
+                crate::chat::ChatMessage {
+                    role: crate::chat::Role::User,
+                    content: format!("message {i}"),
+                    images: None,
+                    tool_calls: None,
+                },
+            );
+        }
+        assert_eq!(
+            super::persisted_message_count(&memory, session_id).await,
+            Some(3)
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn checkpoint_diff_accepts_absolute_and_literal_magic_paths() {
+        let dir = std::env::temp_dir().join(format!("neocoder-diff-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+                .args(args)
+                .current_dir(&dir)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8(out.stdout).unwrap()
+        };
+        git(&["init"]);
+        std::fs::write(dir.join("[ab].txt"), "base\n").unwrap();
+        std::fs::write(dir.join("a.txt"), "base\n").unwrap();
+        git(&["add", "--all"]);
+        git(&["commit", "-m", "base"]);
+        std::fs::write(dir.join("[ab].txt"), "changed\n").unwrap();
+        git(&["add", "--all"]);
+        git(&["commit", "-m", "checkpoint"]);
+        let hash = git(&["rev-parse", "HEAD"]).trim().to_string();
+        let cp = crate::agent::checkpoint::Checkpoint {
+            iteration: 1,
+            timestamp: 0,
+            commit_hash: Some(hash),
+            files: vec![dir.join("[ab].txt").to_string_lossy().into_owned()],
+            description: "test".into(),
+            message_count: Some(0),
+        };
+        let changes = super::checkpoint_diff_in_repo(dir.to_string_lossy().as_ref(), &cp)
+            .await
+            .unwrap();
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].file_path, "[ab].txt");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

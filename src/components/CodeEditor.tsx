@@ -501,6 +501,7 @@ export default function CodeEditor({
           }
         },
       };
+      window.dispatchEvent(new Event("neocoder-editor-ready"));
     }
     return () => {
       delete (window as any).__neocoder_editor;

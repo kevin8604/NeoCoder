@@ -2,9 +2,11 @@
 #[allow(clippy::module_inception)]
 mod tests {
     use crate::agent::tools::{
-        Tool, ToolContext,
+        DeleteFileIo, RealDeleteFileIo, Tool, ToolContext,
         a2a_invoke::{A2aInvoke, resolve_agent_url},
         coverage::CoverageTool,
+        delete_directory::DeleteDirectory,
+        delete_file::DeleteFile,
         edit::Edit,
         git_commit::GitCommit,
         git_diff::GitDiff,
@@ -21,6 +23,7 @@ mod tests {
         ToolContext {
             project_path: project_path.map(|s| s.to_string()),
             indexer: None,
+            delete_file_io: Arc::new(RealDeleteFileIo),
             sandbox: Arc::new(SandboxChecker::new(
                 SandboxConfig {
                     mode: SandboxMode::Permissive,
@@ -41,6 +44,610 @@ mod tests {
             llm_base_url: None,
             llm_model: String::new(),
         }
+    }
+
+    // ── Delete Tool Safety Tests ────────────────────────────────────────────
+
+    fn strict_context(project: &std::path::Path, blocked: Vec<std::path::PathBuf>) -> ToolContext {
+        let mut ctx = create_test_context(project.to_str());
+        ctx.sandbox = Arc::new(SandboxChecker::new(
+            SandboxConfig {
+                mode: SandboxMode::Strict,
+                blocked_paths: blocked
+                    .iter()
+                    .map(|path| path.to_string_lossy().into_owned())
+                    .collect(),
+                ..Default::default()
+            },
+            None,
+        ));
+        ctx
+    }
+
+    fn temp_project(label: &str) -> std::path::PathBuf {
+        let project =
+            std::env::temp_dir().join(format!("neocoder-delete-{label}-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join("sentinel.txt"), "project must survive").unwrap();
+        project
+    }
+
+    fn assert_project_survives(project: &std::path::Path) {
+        assert!(
+            project.is_dir(),
+            "project root must survive: {}",
+            project.display()
+        );
+        assert_eq!(
+            std::fs::read_to_string(project.join("sentinel.txt")).unwrap(),
+            "project must survive"
+        );
+    }
+
+    #[derive(Default)]
+    struct IoCounts {
+        metadata: usize,
+        read_to_string: usize,
+        read_dir: usize,
+    }
+
+    #[derive(Default)]
+    struct RecordingDeleteFileIo {
+        counts: std::sync::Mutex<IoCounts>,
+        read_dir_paths: std::sync::Mutex<Vec<std::path::PathBuf>>,
+    }
+
+    impl RecordingDeleteFileIo {
+        fn counts(&self) -> IoCounts {
+            let counts = self.counts.lock().unwrap();
+            IoCounts {
+                metadata: counts.metadata,
+                read_to_string: counts.read_to_string,
+                read_dir: counts.read_dir,
+            }
+        }
+    }
+
+    impl DeleteFileIo for RecordingDeleteFileIo {
+        fn metadata(&self, path: &std::path::Path) -> std::io::Result<std::fs::Metadata> {
+            self.counts.lock().unwrap().metadata += 1;
+            RealDeleteFileIo.metadata(path)
+        }
+
+        fn symlink_metadata(&self, path: &std::path::Path) -> std::io::Result<std::fs::Metadata> {
+            self.counts.lock().unwrap().metadata += 1;
+            RealDeleteFileIo.symlink_metadata(path)
+        }
+
+        fn read_to_string(&self, path: &std::path::Path) -> std::io::Result<String> {
+            self.counts.lock().unwrap().read_to_string += 1;
+            RealDeleteFileIo.read_to_string(path)
+        }
+
+        fn read_dir(&self, path: &std::path::Path) -> std::io::Result<std::fs::ReadDir> {
+            self.counts.lock().unwrap().read_dir += 1;
+            self.read_dir_paths.lock().unwrap().push(path.to_path_buf());
+            RealDeleteFileIo.read_dir(path)
+        }
+    }
+
+    #[tokio::test]
+    async fn test_delete_tools_hard_denied_targets_perform_no_observed_io() {
+        let project = temp_project("zero-io");
+        let blocked = project.join("blocked");
+        std::fs::create_dir_all(blocked.join("directory")).unwrap();
+        let blocked_file = blocked.join("file.txt");
+        let blocked_directory = blocked.join("directory");
+        std::fs::write(&blocked_file, "keep blocked file").unwrap();
+        std::fs::write(blocked_directory.join("sentinel.txt"), "keep directory").unwrap();
+
+        for (tool, target, original_path) in [
+            (
+                &DeleteFile as &dyn Tool,
+                blocked_file.as_path(),
+                blocked_file.as_path(),
+            ),
+            (
+                &DeleteDirectory as &dyn Tool,
+                blocked_directory.as_path(),
+                blocked_directory.join("sentinel.txt").as_path(),
+            ),
+        ] {
+            let io = Arc::new(RecordingDeleteFileIo::default());
+            let mut ctx = strict_context(&project, vec![blocked.clone()]);
+            ctx.delete_file_io = io.clone();
+            let original = std::fs::read_to_string(original_path).unwrap();
+
+            let result = tool
+                .execute(json!({"path": target.to_string_lossy()}), &ctx)
+                .await;
+
+            assert!(
+                result.starts_with("Error") && result.contains("Sandbox blocked"),
+                "{result}"
+            );
+            let counts = io.counts();
+            assert_eq!(counts.metadata, 0, "{} metadata before denial", tool.name());
+            assert_eq!(
+                counts.read_to_string,
+                0,
+                "{} content read before denial",
+                tool.name()
+            );
+            assert_eq!(
+                counts.read_dir,
+                0,
+                "{} traversal before denial",
+                tool.name()
+            );
+            assert_eq!(std::fs::read_to_string(original_path).unwrap(), original);
+        }
+        assert_project_survives(&project);
+        std::fs::remove_dir_all(project).unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_delete_io_recording_observes_real_allowed_deletion() {
+        for tool in [&DeleteFile as &dyn Tool, &DeleteDirectory as &dyn Tool] {
+            let project = temp_project("recording-control");
+            let target = project.join("target");
+            if tool.name() == "delete_directory" {
+                std::fs::create_dir_all(&target).unwrap();
+                std::fs::write(target.join("child.txt"), "child").unwrap();
+            } else {
+                std::fs::write(&target, "child").unwrap();
+            }
+            let io = Arc::new(RecordingDeleteFileIo::default());
+            let mut ctx = strict_context(&project, vec![]);
+            ctx.delete_file_io = io.clone();
+
+            let result = tool.execute(json!({"path": "target"}), &ctx).await;
+
+            assert!(!result.starts_with("Error"), "{}: {result}", tool.name());
+            assert!(
+                !target.exists(),
+                "recording I/O must delegate real deletion"
+            );
+            let counts = io.counts();
+            assert!(counts.metadata > 0, "{} must observe metadata", tool.name());
+            if tool.name() == "delete_file" {
+                assert!(counts.read_to_string > 0);
+            } else {
+                assert!(counts.read_dir > 0);
+            }
+            assert_project_survives(&project);
+            std::fs::remove_dir_all(project).unwrap();
+        }
+    }
+
+    #[cfg(windows)]
+    fn make_junction(link: &std::path::Path, target: &std::path::Path) {
+        let status = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &link.to_string_lossy(),
+                &target.to_string_lossy(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            status.status.success(),
+            "junction creation failed: {}",
+            String::from_utf8_lossy(&status.stderr)
+        );
+    }
+
+    #[cfg(windows)]
+    fn make_directory_link(link: &std::path::Path, target: &std::path::Path) {
+        make_junction(link, target);
+    }
+
+    #[cfg(not(windows))]
+    fn make_directory_link(link: &std::path::Path, target: &std::path::Path) {
+        std::os::unix::fs::symlink(target, link).unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_delete_tools_reject_project_root_aliases_without_deleting_project() {
+        for mode in [SandboxMode::Strict, SandboxMode::Disabled] {
+            let project = temp_project("root-alias");
+            std::fs::create_dir_all(project.join("sub")).unwrap();
+            let aliases = {
+                make_directory_link(&project.join("root-link"), &project);
+                [
+                    json!("."),
+                    json!(project.to_string_lossy()),
+                    json!("sub/.."),
+                    json!("./sub/../."),
+                    json!("missing/.."),
+                    json!("root-link"),
+                ]
+            };
+            for tool in [&DeleteFile as &dyn Tool, &DeleteDirectory as &dyn Tool] {
+                let mut ctx = strict_context(&project, vec![]);
+                ctx.sandbox = Arc::new(SandboxChecker::new(
+                    SandboxConfig {
+                        mode: mode.clone(),
+                        ..Default::default()
+                    },
+                    None,
+                ));
+                for alias in &aliases {
+                    let result = tool.execute(json!({"path": alias}), &ctx).await;
+                    assert!(
+                        result.starts_with("Error") && result.contains("project root"),
+                        "{} mode={mode:?} alias={alias}: {result}",
+                        tool.name()
+                    );
+                    assert_project_survives(&project);
+                }
+            }
+            std::fs::remove_dir_all(project).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn test_delete_tools_still_delete_ordinary_descendants() {
+        for tool in [&DeleteFile as &dyn Tool, &DeleteDirectory as &dyn Tool] {
+            let project = temp_project("descendant");
+            let target = project.join("nested").join("target");
+            let is_directory = tool.name() == "delete_directory";
+            if is_directory {
+                std::fs::create_dir_all(&target).unwrap();
+                std::fs::write(target.join("child.txt"), "child").unwrap();
+            } else {
+                std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+                std::fs::write(&target, "child").unwrap();
+            }
+            let ctx = strict_context(&project, vec![]);
+            let result = tool.execute(json!({"path": "nested/target"}), &ctx).await;
+            assert!(!result.starts_with("Error"), "{}: {result}", tool.name());
+            assert!(!target.exists());
+            assert_project_survives(&project);
+            std::fs::remove_dir_all(project).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn test_delete_tools_reject_missing_or_blank_path_without_deleting_project() {
+        for tool in [&DeleteFile as &dyn Tool, &DeleteDirectory as &dyn Tool] {
+            for args in [
+                json!({}),
+                json!({"path": ""}),
+                json!({"path": "   "}),
+                json!({"path": 42}),
+                json!({"path": null}),
+                json!({"path": true}),
+                json!({"path": []}),
+                json!({"path": {}}),
+            ] {
+                let project = std::env::temp_dir()
+                    .join(format!("neocoder-delete-invalid-{}", uuid::Uuid::new_v4()));
+                std::fs::create_dir_all(&project).unwrap();
+                let sentinel = project.join("sentinel.txt");
+                std::fs::write(&sentinel, "project must survive").unwrap();
+                let ctx = create_test_context(project.to_str());
+
+                let result = tool.execute(args.clone(), &ctx).await;
+
+                assert!(
+                    result.starts_with("Error"),
+                    "{} args={args}: project_exists={}, sentinel_exists={}, result={result}",
+                    tool.name(),
+                    project.exists(),
+                    sentinel.exists()
+                );
+                assert!(
+                    project.is_dir(),
+                    "{} must not delete the project root",
+                    tool.name()
+                );
+                assert_eq!(
+                    std::fs::read_to_string(&sentinel).unwrap(),
+                    "project must survive"
+                );
+                std::fs::remove_dir_all(project).unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_delete_tools_reject_blocked_and_outside_project_targets() {
+        let root =
+            std::env::temp_dir().join(format!("neocoder-delete-denied-{}", uuid::Uuid::new_v4()));
+        let project = root.join("project");
+        let outside = root.join("outside");
+        let blocked = project.join("blocked");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(blocked.join("directory")).unwrap();
+        std::fs::create_dir_all(outside.join("directory")).unwrap();
+
+        let blocked_file = blocked.join("file.txt");
+        let blocked_directory = blocked.join("directory");
+        let outside_file = outside.join("file.txt");
+        let outside_directory = outside.join("directory");
+        for file in [&blocked_file, &outside_file] {
+            std::fs::write(file, "keep blocked file").unwrap();
+        }
+        for directory in [&blocked_directory, &outside_directory] {
+            std::fs::write(directory.join("sentinel.txt"), "keep directory").unwrap();
+        }
+
+        let mut ctx = create_test_context(project.to_str());
+        ctx.sandbox = Arc::new(SandboxChecker::new(
+            SandboxConfig {
+                mode: SandboxMode::Strict,
+                blocked_paths: vec![blocked.to_string_lossy().into_owned()],
+                ..Default::default()
+            },
+            None,
+        ));
+
+        let cases: [(&dyn Tool, std::path::PathBuf); 4] = [
+            (&DeleteFile, blocked_file),
+            (&DeleteDirectory, blocked_directory),
+            (&DeleteFile, outside_file),
+            (&DeleteDirectory, outside_directory),
+        ];
+        for (tool, target) in cases {
+            let original_path = if target.is_dir() {
+                target.join("sentinel.txt")
+            } else {
+                target.clone()
+            };
+            let original = std::fs::read_to_string(&original_path).unwrap();
+
+            let result = tool
+                .execute(json!({"path": target.to_string_lossy()}), &ctx)
+                .await;
+
+            assert!(
+                result.starts_with("Error") && result.contains("Sandbox blocked"),
+                "{} target={} result={result}",
+                tool.name(),
+                target.display()
+            );
+            assert!(target.exists(), "{} target must remain", tool.name());
+            assert_eq!(std::fs::read_to_string(original_path).unwrap(), original);
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_delete_file_rejects_directory_without_recursive_removal() {
+        let project = temp_project("file-on-directory");
+        let target = project.join("directory");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("child.txt"), "keep child").unwrap();
+        let ctx = strict_context(&project, vec![]);
+
+        let result = DeleteFile.execute(json!({"path": "directory"}), &ctx).await;
+
+        assert!(result.starts_with("Error"), "{result}");
+        assert!(result.contains("directory"), "{result}");
+        assert_eq!(
+            std::fs::read_to_string(target.join("child.txt")).unwrap(),
+            "keep child"
+        );
+        assert_project_survives(&project);
+        std::fs::remove_dir_all(project).unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_delete_directory_aborts_before_removal_for_blocked_child() {
+        let project = temp_project("blocked-child");
+        let target = project.join("parent");
+        let blocked = target.join("blocked");
+        let earlier = target.join("a-remove-only-after-preflight");
+        std::fs::create_dir_all(earlier.join("nested")).unwrap();
+        std::fs::create_dir_all(&blocked).unwrap();
+        std::fs::write(earlier.join("nested/file.txt"), "keep parent").unwrap();
+        std::fs::write(blocked.join("secret.txt"), "keep blocked").unwrap();
+        let ctx = strict_context(&project, vec![blocked.clone()]);
+
+        let result = DeleteDirectory
+            .execute(json!({"path": "parent"}), &ctx)
+            .await;
+
+        assert!(
+            result.starts_with("Error") && result.contains("Sandbox blocked"),
+            "{result}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(earlier.join("nested/file.txt")).unwrap(),
+            "keep parent"
+        );
+        assert_eq!(
+            std::fs::read_to_string(blocked.join("secret.txt")).unwrap(),
+            "keep blocked"
+        );
+        std::fs::remove_dir_all(project).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn test_delete_directory_does_not_traverse_external_junction() {
+        let project = temp_project("external-junction");
+        let target = project.join("parent");
+        let outside =
+            std::env::temp_dir().join(format!("neocoder-delete-external-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret.txt"), "outside must survive").unwrap();
+        make_junction(&target.join("link"), &outside);
+        let ctx = strict_context(&project, vec![]);
+
+        let result = DeleteDirectory
+            .execute(json!({"path": "parent"}), &ctx)
+            .await;
+
+        assert!(
+            result.starts_with("Error") && result.contains("Sandbox blocked"),
+            "{result}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(outside.join("secret.txt")).unwrap(),
+            "outside must survive"
+        );
+        assert!(target.exists());
+        std::fs::remove_dir_all(project).unwrap();
+        std::fs::remove_dir_all(outside).unwrap();
+    }
+
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn test_delete_directory_does_not_traverse_external_symlink() {
+        let project = temp_project("external-symlink");
+        let target = project.join("parent");
+        let outside =
+            std::env::temp_dir().join(format!("neocoder-delete-external-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret.txt"), "outside must survive").unwrap();
+        make_directory_link(&target.join("link"), &outside);
+        let ctx = strict_context(&project, vec![]);
+
+        let result = DeleteDirectory
+            .execute(json!({"path": "parent"}), &ctx)
+            .await;
+
+        assert!(
+            result.starts_with("Error") && result.contains("Sandbox blocked"),
+            "{result}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(outside.join("secret.txt")).unwrap(),
+            "outside must survive"
+        );
+        assert!(target.exists());
+        std::fs::remove_dir_all(project).unwrap();
+        std::fs::remove_dir_all(outside).unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_delete_directory_disabled_mode_does_not_traverse_external_link() {
+        let project = temp_project("disabled-external-link");
+        let target = project.join("parent");
+        let outside =
+            std::env::temp_dir().join(format!("neocoder-delete-external-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret.txt"), "outside must survive").unwrap();
+        make_directory_link(&target.join("link"), &outside);
+        let io = Arc::new(RecordingDeleteFileIo::default());
+        let mut ctx = strict_context(&project, vec![]);
+        ctx.sandbox = Arc::new(SandboxChecker::new(
+            SandboxConfig {
+                mode: SandboxMode::Disabled,
+                ..Default::default()
+            },
+            None,
+        ));
+        ctx.delete_file_io = io.clone();
+
+        let result = DeleteDirectory
+            .execute(json!({"path": "parent"}), &ctx)
+            .await;
+
+        assert!(!result.starts_with("Error"), "{result}");
+        assert!(
+            result.contains("(1 files,"),
+            "a link must count as one entry: {result}"
+        );
+        assert!(!target.exists());
+        assert_eq!(
+            std::fs::read_to_string(outside.join("secret.txt")).unwrap(),
+            "outside must survive"
+        );
+        assert_eq!(io.counts().read_dir, 1, "only the parent may be traversed");
+        assert_eq!(*io.read_dir_paths.lock().unwrap(), vec![target]);
+        std::fs::remove_dir_all(project).unwrap();
+        std::fs::remove_dir_all(outside).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn test_delete_directory_does_not_traverse_ancestor_or_cyclic_junction() {
+        delete_directory_does_not_traverse_ancestor_or_cyclic_link().await;
+    }
+
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn test_delete_directory_does_not_traverse_ancestor_or_cyclic_symlink() {
+        delete_directory_does_not_traverse_ancestor_or_cyclic_link().await;
+    }
+
+    async fn delete_directory_does_not_traverse_ancestor_or_cyclic_link() {
+        let project = temp_project("cyclic-link");
+        let target = project.join("parent");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("child.txt"), "child").unwrap();
+        make_directory_link(&target.join("ancestor"), &project);
+        make_directory_link(&target.join("cycle"), &target);
+        let io = Arc::new(RecordingDeleteFileIo::default());
+        let mut ctx = strict_context(&project, vec![]);
+        ctx.delete_file_io = io.clone();
+
+        let result = DeleteDirectory
+            .execute(json!({"path": "parent"}), &ctx)
+            .await;
+
+        assert!(!result.starts_with("Error"), "{result}");
+        assert!(
+            result.contains("(3 files,"),
+            "one child plus two links must count as three entries: {result}"
+        );
+        assert!(
+            !target.exists(),
+            "links must be removable entries, not traversed"
+        );
+        assert_eq!(
+            io.counts().read_dir,
+            1,
+            "ancestor/cyclic links must not be traversed"
+        );
+        assert_project_survives(&project);
+        std::fs::remove_dir_all(project).unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_delete_directory_aborts_before_removal_for_excessive_depth() {
+        let project = temp_project("excessive-depth");
+        let deep = project.join("deep");
+        #[cfg(windows)]
+        let deep = std::path::PathBuf::from(format!("\\\\?\\{}", deep.display()));
+        std::fs::create_dir_all(&deep).unwrap();
+        let mut leaf = deep.clone();
+        for _ in 0..=129 {
+            leaf.push("d");
+            std::fs::create_dir_all(&leaf).unwrap();
+        }
+        std::fs::write(leaf.join("sentinel.txt"), "keep deep tree").unwrap();
+        let ctx = strict_context(&project, vec![]);
+
+        let result = DeleteDirectory
+            .execute(json!({"path": deep.to_string_lossy()}), &ctx)
+            .await;
+
+        assert!(
+            result.starts_with("Error") && result.contains("maximum preflight depth"),
+            "{result}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(leaf.join("sentinel.txt")).unwrap(),
+            "keep deep tree"
+        );
+        assert_project_survives(&project);
+        #[cfg(windows)]
+        std::fs::remove_dir_all(std::path::PathBuf::from(format!(
+            "\\\\?\\{}",
+            project.display()
+        )))
+        .unwrap();
+        #[cfg(not(windows))]
+        std::fs::remove_dir_all(project).unwrap();
     }
 
     // ── ReadFile Tests ─────────────────────────────────────────────────────

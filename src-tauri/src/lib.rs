@@ -80,6 +80,9 @@ pub fn run() {
                 plan_mode_sessions: Arc::new(std::sync::Mutex::new(
                     std::collections::HashSet::new(),
                 )),
+                session_overrides: Arc::new(
+                    std::sync::Mutex::new(std::collections::HashMap::new()),
+                ),
             });
 
             // Initialize completion cache (LRU, max 200 entries)
@@ -107,6 +110,9 @@ pub fn run() {
                 HashMap::new(),
             )));
 
+            // Authoritative worker lifecycle and atomic rewind reservations.
+            app.manage(Arc::new(commands::chat::RunningAgentSessions::default()));
+
             // Initialize Agent pause control (session-scoped flag + notify)
             app.manage::<agent::PauseControl>(std::sync::Mutex::new(HashMap::new()));
 
@@ -119,9 +125,8 @@ pub fn run() {
             )));
 
             // Initialize EditDiff snapshots
-            app.manage::<commands::project::FileSnapshots>(Arc::new(std::sync::Mutex::new(
-                HashMap::new(),
-            )));
+            app.manage(commands::project::FileSnapshots::default());
+            app.manage(commands::search::TreeIndexes::default());
 
             // Initialize LSP manager
             app.manage::<Arc<LspManager>>(Arc::new(LspManager::new()));
@@ -188,6 +193,8 @@ pub fn run() {
             app.manage::<commands::cloud::CloudTaskState>(cloud_task_manager);
 
             // Initialize PTY (terminal) state
+            app.manage(commands::preview::Servers::default());
+            app.manage(commands::preview::PreviewState::default());
             app.manage(PtyState::new());
 
             // Initialize A2A HTTP server (if enabled in settings)
@@ -401,6 +408,7 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            commands::config::test_agent_permission,
             commands::config::get_settings,
             commands::config::update_settings,
             commands::config::get_app_logs,
@@ -428,6 +436,17 @@ pub fn run() {
             commands::project::create_directory,
             commands::project::delete_file,
             commands::project::rename_file,
+            commands::worktree::create_task_worktree,
+            commands::worktree::list_task_worktrees,
+            commands::worktree::delivery::task_delivery,
+            commands::worktree::delivery::task_patch,
+            commands::worktree::delivery::remote::accounts::repository_accounts,
+            commands::worktree::delivery::team::team_folder,
+            commands::worktree::delivery::team::team_package,
+            commands::worktree::delivery::remote::task_remotes,
+            commands::worktree::delivery::remote::task_remote_action,
+            commands::worktree::delivery::apply_task_delivery,
+            commands::worktree::release_task_worktree,
             commands::project::accept_change,
             commands::project::reject_change,
             commands::project::accept_all_changes,
@@ -449,6 +468,7 @@ pub fn run() {
             commands::search::get_index_stats,
             commands::search_replace::search_in_files,
             commands::search_replace::replace_in_files,
+            commands::eval::live::run_live_eval,
             commands::eval::list_eval_fixtures,
             commands::eval::run_eval_suite,
             commands::eval::run_eval_fixture,
@@ -472,6 +492,7 @@ pub fn run() {
             commands::dap::stop_debug_session,
             commands::chat::answer_agent_question,
             commands::chat::answer_confirm,
+            commands::chat::active_task_sessions,
             commands::chat::cancel_agent,
             commands::chat::pause_agent,
             commands::chat::resume_agent,
@@ -500,6 +521,18 @@ pub fn run() {
             commands::skill::reload_skills,
             commands::skill::save_skill,
             commands::skill::delete_skill,
+            commands::slash::list_builtin_commands,
+            commands::slash::format_builtin_help,
+            commands::slash::get_model_price,
+            commands::slash::get_context_window,
+            commands::slash::rename_session,
+            commands::slash::export_session,
+            commands::slash::compact_session_now,
+            commands::slash::set_session_model,
+            commands::slash::set_session_effort,
+            commands::slash::get_session_overrides,
+            commands::slash::append_quick_memory,
+            commands::slash::rewind_session,
             commands::mcp::list_mcp_servers,
             commands::mcp::connect_mcp_server,
             commands::mcp::disconnect_mcp_server,
@@ -508,12 +541,22 @@ pub fn run() {
             commands::cloud::list_cloud_tasks,
             commands::cloud::cancel_cloud_task,
             commands::cloud::resume_cloud_task,
+            commands::preview::preview_locate,
+            commands::preview::preview_server,
+            commands::preview::preview_open,
+            commands::preview::preview_action,
+            commands::preview::preview_close,
             commands::pty::start_terminal,
             commands::pty::write_stdin,
             commands::pty::stop_terminal,
             commands::pty::resize_terminal,
             commands::dependency_graph::get_dependency_graph,
             commands::review::trigger_auto_review,
+            commands::worktree::delivery::history::task_history,
+            commands::worktree::delivery::history::task_conflict,
+            commands::worktree::delivery::audit::review_snapshot,
+            commands::worktree::delivery::audit::analyze_changes,
+            commands::worktree::delivery::audit::create_repair_tree,
             commands::review::get_auto_review_settings,
             commands::memory::check_local_model,
             commands::memory::search_memory,
@@ -533,8 +576,13 @@ pub fn run() {
             telemetry::get_telemetry_summary,
             telemetry::get_telemetry_events,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|app, event| {
+            if matches!(event, tauri::RunEvent::Exit) {
+                commands::preview::shutdown(app);
+            }
+        });
 }
 
 /// Resolve the code index DB path for the currently active workspace,

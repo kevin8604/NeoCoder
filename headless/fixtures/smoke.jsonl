@@ -1,0 +1,2 @@
+{"id":"addition","prompt":"What is 17 + 25? Return just the digits.","exact":"42"}
+{"id":"rust","prompt":"Which Rust keyword declares a function? Answer with the keyword only.","contains":["fn"],"forbidden":["def"]}

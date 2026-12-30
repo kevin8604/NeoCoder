@@ -2,6 +2,7 @@ import { useState, useEffect, useRef } from "react";
 import { Search, Plug, Bot, Zap } from "lucide-react";
 import {
   getAppLogs,
+  modelContextWindow,
   getLogPath,
   listMcpServers,
   connectMcpServer,
@@ -30,21 +31,6 @@ import {
   type AgentCard,
 } from "../hooks/useTauri";
 
-/** Map model name to context window size (mirrors backend config::model_context_window) */
-function modelContextWindow(model: string): string {
-  const m = model.toLowerCase();
-  if (m.includes("deepseek-v4") || m.includes("deepseek-v3")) return "128K";
-  if (m.includes("deepseek")) return "64K";
-  if (m.includes("claude-3.5-sonnet") || m.includes("claude-3.5-haiku")) return "200K";
-  if (m.includes("claude-3-opus") || m.includes("claude-3-sonnet")) return "200K";
-  if (m.includes("gpt-4o") || m.includes("gpt-4-turbo")) return "128K";
-  if (m.includes("gpt-4")) return "8K";
-  if (m.includes("gpt-3.5")) return "16K";
-  if (m.includes("qwen")) return "128K";
-  if (m.includes("llama-3") || m.includes("llama3")) return "128K";
-  return "32K";
-}
-
 interface SandboxPermissions {
   confirm_write_paths: string[];
   auto_allow_paths: string[];
@@ -53,7 +39,7 @@ interface SandboxPermissions {
 }
 
 interface SandboxConfig {
-  mode: "strict" | "permissive" | "disabled";
+  mode: "strict" | "permissive" | "disabled" | "readonly" | "workspace";
   allowed_paths: string[];
   blocked_paths: string[];
   blocked_commands: string[];
@@ -188,7 +174,32 @@ interface SettingsData {
   sandbox: SandboxConfig;
 }
 
-export default function Settings() {
+function PermissionTest({sandbox,project}:{sandbox:SandboxConfig;project:string}) {
+  const [operation,setOperation]=useState("read");
+  const [target,setTarget]=useState("");
+  const [result,setResult]=useState("");
+  useEffect(()=>setResult(""),[operation,target,sandbox,project]);
+  async function test(){
+    try{
+      const {invoke}=await import("@tauri-apps/api/core");
+      setResult(await invoke<string>("test_agent_permission",{sandbox,project,operation,target}));
+    }catch(e){setResult("未允许 · "+String(e))}
+  }
+  return <details style={{marginBlock:12}}>
+    <summary>试算权限</summary>
+    <p>使用表单中的规则检查，不执行命令、不发起请求。其他工具权限和审批仍适用。</p>
+    <select className="settings-input" value={operation} onChange={e=>setOperation(e.target.value)} aria-label="权限类型">
+      <option value="read">读取文件</option><option value="write">写入文件</option>
+      <option value="command">运行命令</option><option value="url">网络请求</option>
+    </select>
+    <input className="settings-input" value={target} maxLength={2048} onChange={e=>setTarget(e.target.value)}
+      placeholder="相对路径、命令或网址，请勿填写凭据" aria-label="试算目标"/>
+    <button type="button" disabled={!target.trim()} onClick={test}>检查权限</button>
+    <p role="status">{result}</p>
+  </details>;
+}
+
+export default function Settings({project=""}:{project?:string}) {
   const [settings, setSettings] = useState<SettingsData>({
     llm_provider: "deepseek",
     completion_model: "deepseek-chat",
@@ -650,11 +661,12 @@ export default function Settings() {
       const { invoke } = await import("@tauri-apps/api/core");
       await invoke("update_settings", { settings });
       setSaved(true);
+      window.dispatchEvent(new Event('neocoder-policy-saved'));
       setTimeout(() => setSaved(false), 2000);
       loadA2aStatus();
-    } catch {
-      setSaved(true);
-      setTimeout(() => setSaved(false), 2000);
+    } catch (error) {
+      setSaved(false);
+      window.alert("保存设置失败：" + String(error));
     }
   }
 
@@ -718,7 +730,7 @@ export default function Settings() {
           className="settings-select"
           value={settings.keybindings ?? "Default"}
           onChange={(e) => {
-            update("keybindings", e.target.value);
+            update("keybindings", e.target.value === "Vim" ? "Vim" : "Default");
             const scheme = e.target.value === "Vim" ? "vim" : "default";
             localStorage.setItem("neocoder-keybindings", scheme);
           }}
@@ -926,6 +938,8 @@ export default function Settings() {
       {/* ── Sandbox / Permissions ── */}
       <div className="settings-group" style={{ borderTop: "1px solid var(--border, #30363d)", paddingTop: 12, marginTop: 8 }}>
         <label>Sandbox / 权限策略</label>
+        <PermissionTest project={project} sandbox={settings.sandbox}/>
+        <p>保存后对新 Agent 任务生效。只读与工作区模式禁止终端、网络工具、MCP 和子任务调度，保护敏感文件，优先于自动允许列表。模型请求与手动终端独立。</p>
 
         <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8, marginTop: 8 }}>
           <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
@@ -937,6 +951,8 @@ export default function Settings() {
                 update("sandbox", { ...settings.sandbox, mode: e.target.value as SandboxConfig["mode"] })
               }
             >
+              <option value="readonly">只读 · 仅项目文件</option>
+              <option value="workspace">工作区 · 项目读写，禁止命令</option>
               <option value="strict">Strict（仅项目路径+允许路径可写）</option>
               <option value="permissive">Permissive（随处可读，写限项目）</option>
               <option value="disabled">Disabled（关闭沙箱）</option>
@@ -1357,7 +1373,7 @@ export default function Settings() {
             checked={settings.auto_review_on_save || false}
             onChange={(e) => update("auto_review_on_save", e.target.checked)}
           />
-          Review on Save
+          保存后自动审查已跟踪的工作区变更（发送至当前模型）
         </label>
         <label className="settings-checkbox">
           <input
@@ -1365,7 +1381,7 @@ export default function Settings() {
             checked={settings.auto_review_on_commit || false}
             onChange={(e) => update("auto_review_on_commit", e.target.checked)}
           />
-          Review on Commit
+          在任务变更面板提交后自动审查该提交
         </label>
       </div>
 

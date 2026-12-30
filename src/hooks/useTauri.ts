@@ -214,6 +214,22 @@ export async function renameWorkspace(workspaceId: string, newName: string): Pro
   return result !== null;
 }
 
+/** Human-readable context-window size for a model (e.g. "128K"). Shared by the
+ *  Settings model hints and the chat composer badge. */
+export function modelContextWindow(model: string): string {
+  const m = model.toLowerCase();
+  if (m.includes("deepseek-v4") || m.includes("deepseek-v3")) return "128K";
+  if (m.includes("deepseek")) return "64K";
+  if (m.includes("claude-3.5-sonnet") || m.includes("claude-3.5-haiku")) return "200K";
+  if (m.includes("claude-3-opus") || m.includes("claude-3-sonnet")) return "200K";
+  if (m.includes("gpt-4o") || m.includes("gpt-4-turbo")) return "128K";
+  if (m.includes("gpt-4")) return "8K";
+  if (m.includes("gpt-3.5")) return "16K";
+  if (m.includes("qwen")) return "128K";
+  if (m.includes("llama-3") || m.includes("llama3")) return "128K";
+  return "32K";
+}
+
 export async function getSettings(): Promise<AppSettings | null> {
   if (!isTauri()) return null;
   const { invoke } = await import("@tauri-apps/api/core");
@@ -234,6 +250,13 @@ export async function getLspSymbols(language: string, filePath: string): Promise
   return result ?? [];
 }
 
+export type Autonomy = {
+  teamwork: boolean;
+  check: "auto" | "cargo" | "npm" | "build" | "pytest" | "go" | null;
+  repairs: number;
+  memory: string;
+};
+
 export async function sendChatMessage(
   sessionId: string,
   message: string,
@@ -244,10 +267,11 @@ export async function sendChatMessage(
   images?: string[],
   contextFolders?: string[],
   projectPath?: string,
+  autonomy?: Autonomy,
 ): Promise<string | null> {
   if (!isTauri()) return null;
   const { invoke } = await import("@tauri-apps/api/core");
-  return tryInvoke(() => invoke<string>("send_message", {
+  return invoke<string>("send_message", {
     sessionId,
     message,
     mode,
@@ -257,7 +281,8 @@ export async function sendChatMessage(
     planMode: planMode || false,
     images: images || null,
     contextFolders: contextFolders || [],
-  }));
+    autonomy: autonomy || null,
+  });
 }
 
 export async function newSession(): Promise<string | null> {
@@ -332,10 +357,10 @@ export async function startLsp(language: string, rootUri: string): Promise<boole
   return (await tryInvoke(() => invoke<void>("start_lsp", { language, rootUri }))) !== null;
 }
 
-export async function searchCodebase(query: string, maxResults?: number): Promise<SearchResult[]> {
+export async function searchCodebase(query: string, maxResults?: number, projectPath?: string): Promise<SearchResult[]> {
   if (!isTauri()) return [];
   const { invoke } = await import("@tauri-apps/api/core");
-  const result = await tryInvoke(() => invoke<SearchResult[]>("search_codebase", { query, maxResults: maxResults ?? 5 }));
+  const result = await tryInvoke(() => invoke<SearchResult[]>("search_codebase", { query, maxResults: maxResults ?? 5, projectPath }));
   return result ?? [];
 }
 
@@ -1364,17 +1389,20 @@ export interface EvalFixtureMeta {
 
 export async function listEvalFixtures(): Promise<EvalFixtureMeta[]> {
   if (!isTauri()) return [];
+  const { invoke } = await import("@tauri-apps/api/core");
   const result = await tryInvoke(() => invoke<EvalFixtureMeta[]>("list_eval_fixtures"));
   return result ?? [];
 }
 
 export async function runEvalSuite(): Promise<EvalResult[] | null> {
   if (!isTauri()) return null;
+  const { invoke } = await import("@tauri-apps/api/core");
   return tryInvoke(() => invoke<EvalResult[]>("run_eval_suite"));
 }
 
 export async function runEvalFixture(fixtureId: string): Promise<EvalResult | null> {
   if (!isTauri()) return null;
+  const { invoke } = await import("@tauri-apps/api/core");
   return tryInvoke(() => invoke<EvalResult>("run_eval_fixture", { fixtureId }));
 }
 
@@ -1406,6 +1434,7 @@ export interface TuningReport {
 
 export async function runAgentTuning(): Promise<TuningReport | null> {
   if (!isTauri()) return null;
+  const { invoke } = await import("@tauri-apps/api/core");
   return tryInvoke(() => invoke<TuningReport>("run_agent_tuning"));
 }
 
@@ -1431,6 +1460,7 @@ export interface TuningOutcome {
 
 export async function applyAgentTuning(): Promise<TuningOutcome | null> {
   if (!isTauri()) return null;
+  const { invoke } = await import("@tauri-apps/api/core");
   return tryInvoke(() => invoke<TuningOutcome>("apply_agent_tuning"));
 }
 
@@ -1447,6 +1477,7 @@ export interface TuningReportEntry {
 
 export async function getTuningReports(limit?: number): Promise<TuningReportEntry[]> {
   if (!isTauri()) return [];
+  const { invoke } = await import("@tauri-apps/api/core");
   const r = await tryInvoke(() =>
     invoke<TuningReportEntry[]>("get_tuning_reports", { limit: limit ?? 20 }),
   );
@@ -1470,6 +1501,7 @@ export interface FailureLesson {
 
 export async function getFailureLessons(): Promise<FailureLesson[]> {
   if (!isTauri()) return [];
+  const { invoke } = await import("@tauri-apps/api/core");
   const result = await tryInvoke(() => invoke<FailureLesson[]>("get_failure_lessons"));
   return result ?? [];
 }
@@ -1479,11 +1511,13 @@ export async function deleteFailureLesson(
   signature: string,
 ): Promise<boolean | null> {
   if (!isTauri()) return null;
+  const { invoke } = await import("@tauri-apps/api/core");
   return tryInvoke(() => invoke<boolean>("delete_failure_lesson", { project, signature }));
 }
 
 export async function clearFailureLessons(project?: string): Promise<number | null> {
   if (!isTauri()) return null;
+  const { invoke } = await import("@tauri-apps/api/core");
   return tryInvoke(() =>
     invoke<number>("clear_failure_lessons", project ? { project } : {}),
   );
@@ -1491,6 +1525,7 @@ export async function clearFailureLessons(project?: string): Promise<number | nu
 
 export async function pruneFailureLessons(days?: number): Promise<number | null> {
   if (!isTauri()) return null;
+  const { invoke } = await import("@tauri-apps/api/core");
   return tryInvoke(() => invoke<number>("prune_failure_lessons", days ? { days } : {}));
 }
 
@@ -1505,10 +1540,130 @@ export interface ImportResult {
 
 export async function exportKnowledgePack(): Promise<string | null> {
   if (!isTauri()) return null;
+  const { invoke } = await import("@tauri-apps/api/core");
   return tryInvoke(() => invoke<string>("export_knowledge_pack"));
 }
 
 export async function importKnowledgePack(): Promise<ImportResult | null> {
   if (!isTauri()) return null;
+  const { invoke } = await import("@tauri-apps/api/core");
   return tryInvoke(() => invoke<ImportResult>("import_knowledge_pack"));
+}
+
+// ── Built-in slash commands ─────────────────────────────────────────────────
+// The registry, help text, pricing and context-window size all come from Rust so
+// the composer menu and the agent never disagree. Write commands deliberately do
+// NOT use tryInvoke: their error strings are user-facing usage hints.
+
+export type CommandGroup = "help" | "context" | "metrics" | "session" | "model";
+
+export interface BuiltinCommand {
+  name: string;
+  args_hint: string;
+  description: string;
+  group: CommandGroup;
+  args_required: boolean;
+}
+
+export async function listBuiltinCommands(): Promise<BuiltinCommand[]> {
+  if (!isTauri()) return [];
+  const { invoke } = await import("@tauri-apps/api/core");
+  const r = await tryInvoke(() => invoke<BuiltinCommand[]>("list_builtin_commands"));
+  return r ?? [];
+}
+
+export async function formatBuiltinHelp(filter?: string): Promise<string> {
+  if (!isTauri()) return "斜杠命令只在桌面端可用。";
+  const { invoke } = await import("@tauri-apps/api/core");
+  return invoke<string>("format_builtin_help", { filter: filter || null });
+}
+
+export interface ModelPrice {
+  input: number;
+  output: number;
+}
+
+export async function getModelPrice(model: string): Promise<ModelPrice | null> {
+  if (!isTauri()) return null;
+  const { invoke } = await import("@tauri-apps/api/core");
+  return tryInvoke(() => invoke<ModelPrice | null>("get_model_price", { model }));
+}
+
+/** Authoritative window size (tokens) from the table the compaction threshold uses. */
+export async function getContextWindow(model: string): Promise<number> {
+  if (!isTauri()) return 0;
+  const { invoke } = await import("@tauri-apps/api/core");
+  const r = await tryInvoke(() => invoke<number>("get_context_window", { model }));
+  return r ?? 0;
+}
+
+export async function renameSessionTitle(sessionId: string, title: string): Promise<string> {
+  const { invoke } = await import("@tauri-apps/api/core");
+  return invoke<string>("rename_session", { sessionId, title });
+}
+
+export interface ExportedSession {
+  path: string;
+  message_count: number;
+  bytes: number;
+  title: string;
+}
+
+export async function exportSessionTranscript(
+  sessionId: string,
+  filename?: string,
+): Promise<ExportedSession> {
+  const { invoke } = await import("@tauri-apps/api/core");
+  return invoke<ExportedSession>("export_session", { sessionId, filename: filename || null });
+}
+
+export interface CompactReport {
+  compacted: boolean;
+  messages_before: number;
+  messages_after: number;
+  tokens_before: number;
+  tokens_after: number;
+  note: string;
+}
+
+export async function compactSessionNow(sessionId: string, focus?: string): Promise<CompactReport> {
+  const { invoke } = await import("@tauri-apps/api/core");
+  return invoke<CompactReport>("compact_session_now", { sessionId, focus: focus || null });
+}
+
+/** Returns the effective model, or "" when the override was cleared. */
+export async function setSessionModel(sessionId: string, model?: string): Promise<string> {
+  const { invoke } = await import("@tauri-apps/api/core");
+  return invoke<string>("set_session_model", { sessionId, model: model || null });
+}
+
+/** Returns the canonical level, or "" when cleared. Unknown levels throw with the menu. */
+export async function setSessionEffort(sessionId: string, effort?: string): Promise<string> {
+  const { invoke } = await import("@tauri-apps/api/core");
+  return invoke<string>("set_session_effort", { sessionId, effort: effort || null });
+}
+
+export interface SessionOverridesView {
+  model: string | null;
+  effort: string | null;
+  effort_levels: string[];
+}
+
+export async function getSessionOverrides(sessionId: string): Promise<SessionOverridesView | null> {
+  if (!isTauri()) return null;
+  const { invoke } = await import("@tauri-apps/api/core");
+  return tryInvoke(() => invoke<SessionOverridesView>("get_session_overrides", { sessionId }));
+}
+
+/** Returns the destination label ("MEMORY.md" or "今日笔记"). */
+export async function appendQuickMemory(entry: string, toLongTerm?: boolean): Promise<string> {
+  const { invoke } = await import("@tauri-apps/api/core");
+  return invoke<string>("append_quick_memory", { entry, toLongTerm: toLongTerm ?? false });
+}
+
+export async function clearSessionMessages(sessionId: string): Promise<boolean> {
+  if (!isTauri()) return true;
+  const { invoke } = await import("@tauri-apps/api/core");
+  await invoke<void>("clear_session", { sessionId });
+  return true;
 }

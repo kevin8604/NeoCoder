@@ -5,6 +5,8 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "test": "node --test scripts/*.test.mjs",
+    "check:bundle": "node scripts/check-bundle.mjs",
     "build": "tsc && vite build",
     "preview": "vite preview",
     "tauri": "tauri"

@@ -14,13 +14,14 @@
 //!   tokio executor is never blocked by PTY I/O.
 
 use super::{Tool, ToolContext};
-use crate::terminal::{completion_marker_cmd, detect_shell, spawn_pty};
+use crate::terminal::{completion_marker_cmd, detect_shell, spawn_pty_in};
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::sync::{Arc, LazyLock, Mutex};
 
 /// A live agent shell session.
 pub struct AgentPtySession {
+    project: Option<String>,
     reader: Arc<Mutex<Box<dyn Read + Send>>>,
     writer: Arc<Mutex<Box<dyn Write + Send>>>,
     child: Arc<Mutex<Box<dyn portable_pty::Child + Send>>>,
@@ -32,15 +33,30 @@ pub struct AgentPtySession {
 static AGENT_SESSIONS: LazyLock<Mutex<HashMap<String, Arc<AgentPtySession>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+pub(crate) fn close_project(path: &str) {
+    if let Ok(mut sessions) = AGENT_SESSIONS.lock() {
+        sessions.retain(|_, shell| {
+            if shell.project.as_deref() != Some(path) {
+                return true;
+            }
+            if let Ok(mut child) = shell.child.lock() {
+                let _ = child.kill();
+            }
+            false
+        });
+    }
+}
+
 /// Number of agent PTY sessions kept alive at most (LRU-evict oldest on overflow).
 const MAX_SESSIONS: usize = 4;
 
-fn spawn_session() -> Result<Arc<AgentPtySession>, String> {
+fn spawn_session(cwd: Option<&str>) -> Result<Arc<AgentPtySession>, String> {
     let (shell, flavor) = detect_shell();
-    let handles = spawn_pty(&shell, 24, 120)?;
+    let handles = spawn_pty_in(&shell, 24, 120, cwd)?;
     let marker_cmd = completion_marker_cmd(&flavor);
 
     Ok(Arc::new(AgentPtySession {
+        project: cwd.map(str::to_owned),
         reader: Arc::new(Mutex::new(handles.reader)),
         writer: Arc::new(Mutex::new(handles.writer)),
         child: Arc::new(Mutex::new(handles.child)),
@@ -49,7 +65,10 @@ fn spawn_session() -> Result<Arc<AgentPtySession>, String> {
     }))
 }
 
-fn get_or_create_session(session_id: &str) -> Result<Arc<AgentPtySession>, String> {
+fn get_or_create_session(
+    session_id: &str,
+    cwd: Option<&str>,
+) -> Result<Arc<AgentPtySession>, String> {
     let mut sessions = AGENT_SESSIONS.lock().map_err(|e| e.to_string())?;
     if let Some(s) = sessions.get(session_id) {
         // Session still alive?
@@ -64,14 +83,18 @@ fn get_or_create_session(session_id: &str) -> Result<Arc<AgentPtySession>, Strin
 
     // Evict oldest when at capacity (FIFO)
     while sessions.len() >= MAX_SESSIONS {
-        if let Some(oldest) = sessions.keys().next().cloned() {
+        if let Some(oldest) = sessions
+            .iter()
+            .find(|(_, s)| Arc::strong_count(s) == 1)
+            .map(|(k, _)| k.clone())
+        {
             sessions.remove(&oldest);
         } else {
             break;
         }
     }
 
-    let session = spawn_session()?;
+    let session = spawn_session(cwd)?;
     sessions.insert(session_id.to_string(), session.clone());
     Ok(session)
 }
@@ -190,12 +213,13 @@ impl Tool for RunTerminalSession {
         }
 
         let session_id = args["session_id"].as_str().unwrap_or("default");
+        let key = format!("{:?}", (&ctx.session_id, &ctx.project_path, session_id));
         let reset = args["reset"].as_bool().unwrap_or(false);
         let timeout = args["timeout_seconds"].as_u64().unwrap_or(30).clamp(5, 300);
 
         if reset
             && let Ok(mut sessions) = AGENT_SESSIONS.lock()
-            && let Some(s) = sessions.remove(session_id)
+            && let Some(s) = sessions.remove(&key)
         {
             if let Ok(mut child) = s.child.lock() {
                 let _ = child.kill();
@@ -203,7 +227,7 @@ impl Tool for RunTerminalSession {
             log::info!("[TermSession] Reset session '{}'", session_id);
         }
 
-        let session = match get_or_create_session(session_id) {
+        let session = match get_or_create_session(&key, ctx.project_path.as_deref()) {
             Ok(s) => s,
             Err(e) => return format!("Error: failed to start terminal session: {}", e),
         };
