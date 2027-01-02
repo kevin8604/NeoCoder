@@ -25,6 +25,7 @@ struct Browser {
     socket: WebSocketStream<MaybeTlsStream<TcpStream>>,
     key: String,
     origin: String,
+    reads: Vec<String>,
     seq: u64,
     events: Vec<Value>,
 }
@@ -226,6 +227,7 @@ impl Browser {
             socket,
             key: Uuid::new_v4().to_string(),
             origin: url.origin().ascii_serialization(),
+            reads: Vec::new(),
             seq: 0,
             events: vec![],
         };
@@ -325,6 +327,32 @@ impl Browser {
 
     async fn act(&mut self, action: Action) -> Result<Value, String> {
         match action {
+            Action::Snapshot { confirmed } => {
+                let time = chrono::Local::now().format("%H:%M:%S");
+                self.reads.insert(
+                    0,
+                    format!(
+                        "{time} · {} · 页面摘要 · {}",
+                        self.origin,
+                        if confirmed { "授权读取" } else { "拒绝" }
+                    ),
+                );
+                self.reads.truncate(20);
+                if !confirmed {
+                    return Err("请先授权读取页面摘要".into());
+                }
+                let res = self
+                    .rpc(
+                        "Runtime.evaluate",
+                        json!({
+                            "expression":include_str!("preview_snapshot.js"),
+                            "returnByValue":true,
+                            "timeout":1500
+                        }),
+                    )
+                    .await?;
+                return snapshot(&self.origin, &res["result"]["value"]);
+            }
             Action::Frame => {
                 let mut result = self
                     .rpc(
@@ -333,7 +361,7 @@ impl Browser {
                     )
                     .await?;
                 return Ok(
-                    json!({"image":result["data"].take(),"events":std::mem::take(&mut self.events)}),
+                    json!({"image":result["data"].take(),"reads":self.reads,"events":std::mem::take(&mut self.events)}),
                 );
             }
             Action::Resize { width, height } => self.size(width, height).await?,
@@ -397,9 +425,22 @@ impl Browser {
     }
 }
 
+fn snapshot(origin: &str, value: &Value) -> Result<Value, String> {
+    if value["origin"].as_str() != Some(origin) || value.to_string().len() > 24000 {
+        return Err("页面来源已变化或摘要过长".into());
+    }
+    let title = value["title"].as_str().ok_or("无法读取页面标题")?;
+    let headings = value["headings"].as_array().ok_or("无法读取页面结构")?;
+    if headings.len() > 20 || headings.iter().any(|h| !h.is_string()) {
+        return Err("无效的页面结构".into());
+    }
+    Ok(json!({"origin": origin, "title": title, "headings": headings}))
+}
+
 #[derive(serde::Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum Action {
+    Snapshot { confirmed: bool },
     Frame,
     Reload,
     Resize { width: u32, height: u32 },
@@ -838,13 +879,22 @@ mod tests {
         assert_eq!(hits[0]["line"], 2);
     }
 
+    #[test]
+    fn snapshot_is_scoped_and_filters_fields() {
+        let value = json!({"origin":"http://localhost:3000","title":"sample","headings":["H1"],"other":"secret"});
+        assert!(snapshot("http://localhost:3001", &value).is_err());
+        let data = snapshot("http://localhost:3000", &value).unwrap();
+        assert!(data.get("other").is_none());
+        assert_eq!(data["headings"][0], "H1");
+    }
+
     #[tokio::test]
     #[ignore = "requires a locally installed Chromium and loopback"]
     async fn browser_smoke() {
         let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = local_url(&format!("http://{}", server.local_addr().unwrap())).unwrap();
         let app=axum::Router::new().route("/",axum::routing::get(||async{
-            axum::response::Html(r#"<button id="ok" style="width:150px;height:80px" onclick="this.innerText='Done'">Hello</button><script>console.error('sample error');fetch('/missing')</script>"#)
+            axum::response::Html(r#"<button id="ok" style="width:150px;height:80px" onclick="this.innerText='Done'">Hello</button><h1>Summary</h1><form><h2>Hidden</h2></form><script>console.error('sample error');fetch('/missing')</script>"#)
         }));
         let task = tokio::spawn(async move { axum::serve(server, app).await.unwrap() });
         let mut b = Browser::open(url, 420, 680).await.unwrap();
@@ -853,6 +903,9 @@ mod tests {
         assert!(frame["image"].as_str().unwrap().len() > 100);
         assert!(frame["events"].to_string().contains("sample error"));
         assert!(frame["events"].to_string().contains("404"));
+        assert!(b.act(Action::Snapshot { confirmed: false }).await.is_err());
+        let data = b.act(Action::Snapshot { confirmed: true }).await.unwrap();
+        assert_eq!(data["headings"], json!(["Summary"]));
         let picked = b.act(Action::Pick { x: 40, y: 25 }).await.unwrap();
         assert_eq!(picked["id"], "ok");
         b.act(Action::Click { x: 40, y: 25 }).await.unwrap();

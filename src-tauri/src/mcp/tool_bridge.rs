@@ -21,14 +21,21 @@ pub struct McpToolWrapper {
     pub definition: McpToolDef,
     /// Reference to the shared MCP registry for dispatching calls.
     registry: Arc<McpRegistry>,
+    generation: uuid::Uuid,
 }
 
 impl McpToolWrapper {
-    pub fn new(prefixed_name: String, definition: McpToolDef, registry: Arc<McpRegistry>) -> Self {
+    pub fn new(
+        prefixed_name: String,
+        definition: McpToolDef,
+        registry: Arc<McpRegistry>,
+        generation: uuid::Uuid,
+    ) -> Self {
         Self {
             prefixed_name,
             definition,
             registry,
+            generation,
         }
     }
 
@@ -51,8 +58,17 @@ impl Tool for McpToolWrapper {
         &self.prefixed_name
     }
 
-    async fn execute(&self, args: serde_json::Value, _ctx: &ToolContext) -> String {
-        match self.registry.call_tool(&self.prefixed_name, args).await {
+    async fn execute(&self, args: serde_json::Value, ctx: &ToolContext) -> String {
+        match self
+            .registry
+            .call_tool(
+                &self.prefixed_name,
+                args,
+                ctx.project_path.as_deref(),
+                self.generation,
+            )
+            .await
+        {
             Ok(result) => result,
             Err(e) => format!("[MCP_ERROR] {}: {}", self.prefixed_name, e),
         }

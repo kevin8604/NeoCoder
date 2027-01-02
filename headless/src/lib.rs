@@ -1,5 +1,9 @@
-//! Read-only, tool-free model calls shared by the standalone binary and desktop evals.
+//! Shared model and agent services with no desktop dependencies.
 pub mod cli;
+pub mod engine;
+pub mod hooks;
+pub mod rules;
+pub mod runtime;
 use reqwest::{Client, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -13,10 +17,12 @@ pub const SYSTEM: &str =
 pub const SMOKE: &str = include_str!("../fixtures/smoke.jsonl");
 pub const MAX_INPUT: usize = 65536;
 pub const MAX_BATCH: usize = 524288;
-#[derive(Clone, Copy, PartialEq, clap::ValueEnum)]
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
 pub enum Provider {
     #[value(name = "openai")]
     OpenAI,
+    Custom,
     #[value(name = "deepseek")]
     DeepSeek,
     #[value(alias = "claude")]
@@ -26,7 +32,7 @@ pub enum Provider {
 impl Provider {
     fn base(self) -> &'static str {
         match self {
-            Self::OpenAI => "https://api.openai.com/v1",
+            Self::OpenAI | Self::Custom => "https://api.openai.com/v1",
             Self::DeepSeek => "https://api.deepseek.com/v1",
             Self::Anthropic => "https://api.anthropic.com/v1",
             Self::Ollama => "http://localhost:11434",
@@ -38,6 +44,7 @@ pub struct Model {
     provider: Provider,
     key: String,
     url: Url,
+    base_url: Option<String>,
     pub name: String,
     pub max_tokens: u32,
 }
@@ -68,6 +75,9 @@ impl Model {
             || !(1..=600).contains(&seconds)
         {
             return Err("Invalid model or limits".into());
+        }
+        if provider == Provider::Custom && base.is_none() {
+            return Err("Custom provider requires --base-url".into());
         }
         let suffix = match provider {
             Provider::Anthropic => "messages",
@@ -115,6 +125,7 @@ impl Model {
             provider,
             key,
             url,
+            base_url: base.map(String::from),
             name,
             max_tokens,
         })
@@ -127,58 +138,29 @@ impl Model {
         mut delta: impl FnMut(&str) -> Result<(), String>,
     ) -> Result<Answer, String> {
         let start = Instant::now();
-        let mut req = self.client.post(self.url.clone());
-        let mut body = json!({"messages":messages,"model":self.name,"stream":true});
-        if self.provider == Provider::Anthropic {
-            req = req
-                .header("x-api-key", &self.key)
-                .header("anthropic-version", "2023-06-01");
-            body["system"] = json!(system);
-        } else {
-            body["messages"]
-                .as_array_mut()
-                .unwrap()
-                .insert(0, json!({"role":"system","content":system}));
-            if !self.key.is_empty() {
-                req = req.bearer_auth(&self.key);
-            }
-        }
-        if self.provider == Provider::Ollama {
-            body["options"] = json!({"num_predict":self.max_tokens,"temperature":temperature});
-        } else {
-            body["max_tokens"] = json!(self.max_tokens);
-            body["temperature"] = json!(temperature);
-        }
-        let mut res = req.json(&body).send().await.map_err(network)?;
-        if !res.status().is_success() {
-            return Err(format!("Model HTTP {}", res.status().as_u16()));
-        }
-        let mut stream = Stream::default();
-        let mut pending = Vec::new();
-        let mut total = 0;
-        while let Some(chunk) = res.chunk().await.map_err(network)? {
-            total += chunk.len();
-            if total > 16 * 1024 * 1024 {
-                return Err("Response limit exceeded".into());
-            }
-            for part in chunk.split_inclusive(|b| *b == b'\n') {
-                pending.extend_from_slice(part);
-                if pending.len() > 1024 * 1024 {
-                    return Err("Frame limit exceeded".into());
-                }
-                if pending.last() == Some(&b'\n') {
-                    stream.line(&pending, self.provider, start, &mut delta)?;
-                    pending.clear();
-                    if stream.done {
-                        return stream.finish(start);
-                    }
-                }
-            }
-        }
-        if !pending.is_empty() {
-            stream.line(&pending, self.provider, start, &mut delta)?;
-        }
-        stream.finish(start)
+        let mut first = None;
+        let history = messages.iter().map(|m| json!(m)).collect::<Vec<_>>();
+        let turn = self
+            .turn(
+                engine::Request {
+                    system,
+                    messages: &history,
+                    tools: &[],
+                    temperature,
+                    stream: true,
+                },
+                |s| {
+                    first.get_or_insert_with(|| start.elapsed().as_millis());
+                    delta(s)
+                },
+            )
+            .await?;
+        Ok(Answer {
+            text: turn.text,
+            elapsed_ms: start.elapsed().as_millis(),
+            first_token_ms: first.unwrap_or_default(),
+            output_tokens: turn.output_tokens,
+        })
     }
 }
 fn network(e: reqwest::Error) -> String {
@@ -189,95 +171,6 @@ fn network(e: reqwest::Error) -> String {
     }
     .to_string()
 }
-#[derive(Default)]
-struct Stream {
-    text: String,
-    first: Option<u128>,
-    tokens: Option<u64>,
-    done: bool,
-    limited: bool,
-}
-impl Stream {
-    fn line(
-        &mut self,
-        bytes: &[u8],
-        provider: Provider,
-        start: Instant,
-        delta: &mut impl FnMut(&str) -> Result<(), String>,
-    ) -> Result<(), String> {
-        let line = std::str::from_utf8(bytes)
-            .map_err(|_| "Invalid UTF-8 frame")?
-            .trim();
-        if line.is_empty() || line.starts_with(':') {
-            return Ok(());
-        }
-        let data = if provider == Provider::Ollama {
-            line
-        } else {
-            let Some(payload) = line.strip_prefix("data:") else {
-                return Ok(());
-            };
-            payload.trim()
-        };
-        if provider != Provider::Ollama && data == "[DONE]" {
-            self.done = true;
-            return Ok(());
-        }
-        let v: Value = serde_json::from_str(data).map_err(|_| "Invalid model stream")?;
-        if !v["error"].is_null() || v["type"] == "error" {
-            return Err("Model stream reported an error".into());
-        }
-        let (text, usage) = match provider {
-            Provider::Ollama => {
-                self.done = v["done"] == true;
-                self.limited |= v["done_reason"] == "length";
-                (&v["message"]["content"], &v["eval_count"])
-            }
-            Provider::Anthropic => {
-                self.done = v["type"] == "message_stop";
-                self.limited |= v["delta"]["stop_reason"] == "max_tokens";
-                (&v["delta"]["text"], &v["usage"]["output_tokens"])
-            }
-            _ => {
-                let choice = &v["choices"][0];
-                self.limited |= choice["finish_reason"] == "length"
-                    || choice["finish_reason"] == "content_filter";
-                (
-                    &choice["delta"]["content"],
-                    &v["usage"]["completion_tokens"],
-                )
-            }
-        };
-        if let Some(n) = usage.as_u64() {
-            self.tokens = Some(n);
-        }
-        if let Some(token) = text.as_str().filter(|s| !s.is_empty()) {
-            if self.text.len() + token.len() > 1024 * 1024 {
-                return Err("Answer limit exceeded".into());
-            }
-            self.first
-                .get_or_insert_with(|| start.elapsed().as_millis());
-            self.text.push_str(token);
-            delta(token)?;
-        }
-        Ok(())
-    }
-    fn finish(self, start: Instant) -> Result<Answer, String> {
-        if !self.done || self.text.trim().is_empty() {
-            return Err("Empty or interrupted model stream".into());
-        }
-        if self.limited {
-            return Err("Model output truncated".into());
-        }
-        Ok(Answer {
-            text: self.text,
-            elapsed_ms: start.elapsed().as_millis(),
-            first_token_ms: self.first.unwrap_or_default(),
-            output_tokens: self.tokens,
-        })
-    }
-}
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Case {
@@ -308,6 +201,36 @@ impl Case {
         reasons
     }
 }
+/// Both call and token limits cover all models together, before the first request.
+pub fn batch_suite(
+    raw: &str,
+    max_calls: u32,
+    max_tokens: u32,
+    budget: u32,
+    models: usize,
+) -> Result<Vec<Case>, String> {
+    if !(1..=2).contains(&models) || max_calls > 100 || budget > 1_000_000 {
+        return Err("Invalid suite size or budget".into());
+    }
+    suite(
+        raw,
+        max_calls / models as u32,
+        max_tokens,
+        budget / models as u32,
+    )
+}
+
+pub fn evaluation_models(primary: &str, candidate: Option<&str>) -> Result<Vec<String>, String> {
+    let mut names = vec![primary.to_owned()];
+    if let Some(name) = candidate.map(str::trim) {
+        if name.is_empty() || name == primary.trim() {
+            return Err("Specify a different candidate model".into());
+        }
+        names.push(name.to_owned());
+    }
+    Ok(names)
+}
+
 pub fn suite(raw: &str, max_calls: u32, max_tokens: u32, budget: u32) -> Result<Vec<Case>, String> {
     if raw.len() > MAX_BATCH
         || !(1..=100).contains(&max_calls)

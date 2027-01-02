@@ -18,6 +18,7 @@ Open a Git project and create a task. Choose a separate worktree for parallel ed
 - **Autonomous tasks** can run planning and QA analysis in parallel, verify changes and retry a failed check within a fixed budget.
 - **Preview** connects to a local HTTP development server using a temporary Chrome, Edge or Chromium profile. Select an element to find source candidates, inspect errors and prepare a debugging prompt.
 - **Permissions** include read-only and workspace-only Agent profiles. Use the settings panel to test a rule before saving it. Project scripts run with your local user privileges.
+- **Agent CLI** supports `exec`, `review`, `resume`, model probing, workspace tools, JSON/JSONL and validated output. [CLI guide](docs/headless.md)
 - **Headless CLI** supports stdin, JSONL events and opt-in live evaluations. Run `cargo run --locked -p neocoder-headless -- --help` without starting the desktop app.
 
 See the [workflow guides](#使用指南) for setup and limitations.
@@ -181,11 +182,13 @@ NeoCoder 是一款基于 **Tauri 2.0 + React + Rust** 构建的桌面 AI 编程�
 | 想完成的操作 | 入口与文档 |
 | --- | --- |
 | 并行开发、配置队列、处理冲突或修复 CI | [任务中心与变更面板](docs/task-workflows.md) |
+| 授权分层项目规则、对比真实模型、导入仓库 Issue 与页面摘要 | [第 27–29 阶段使用指南](docs/project-rules-and-connectors.md) |
+| 回退 CLI 写入、配置工具 Hooks、检查后台工作树及插件 MCP 权限 | [第 23–26 阶段使用指南](docs/agent-safety-and-automation.md) |
 | 配置企业仓库、迁移工作流、管理插件和团队包 | [团队与扩展](docs/workspace-packs.md) |
 | 使用项目记忆、协作规划、自动验证和失败修复 | [Agent → 自主](docs/autonomous-tasks.md) |
 | 启动本地预览、选取元素、定位源码、复测异常 | [顶部工具栏 → 预览](docs/preview-and-permissions.md) |
 | 限制 Agent 读写和命令权限、试算规则 | [设置 → Sandbox / 权限策略](docs/preview-and-permissions.md#权限配置) |
-| 在终端调用模型、消费 JSONL 或运行真实评估 | [Headless CLI 与模型评估](docs/headless.md) |
+| 在终端执行 Agent、审查 Git 变更、恢复任务或运行真实评估 | [Headless CLI 与模型评估](docs/headless.md) |
 | 了解组件边界、任务生命周期与本地测试 | [架构与开发说明](ARCHITECTURE.md) |
 
 预览需要本机安装 Chrome、Edge 或 Chromium。启动项目脚本前请确认项目可信。真实模型评估和协作分析会向当前模型发送数据，可能产生费用。
@@ -196,7 +199,8 @@ NeoCoder 是一款基于 **Tauri 2.0 + React + Rust** 构建的桌面 AI 编程�
 - **AI Agent 系统** — 迭代推理循环，41 个内置工具，子 Agent 调度，危险操作确认
 - **智能代码补全** — FIM（Fill-in-the-Middle）范式，LRU 缓存，幽灵文本展示
 - **RAG 代码搜索** — 混合搜索：向量相似度（60%）+ BM25 关键词匹配（40%）
-- **多 LLM 提供商** — 支持 OpenAI、DeepSeek、Anthropic 和 Ollama（本地部署）
+- **统一模型引擎** 支持 OpenAI、DeepSeek、Anthropic、Ollama 和自定义 OpenAI 兼容服务的工具调用，设置中可检测工具调用和结果回传。
+- **独立 Agent CLI** 支持只读审查、授权编辑、任务恢复、变更回退、工具 Hooks、JSONL 事件和 JSON Schema 子集校验。详见[命令行指南](docs/headless.md)。
 - **LSP 集成** — 10 种语言服务器（Rust、TypeScript、Python、Go、Java、C/C++、Ruby、PHP、C#、Kotlin）
 - **记忆系统** — 会话持久化（Markdown）、长期记忆（MEMORY.md）、每日笔记、Dreaming（LLM 摘要生成）
 - **MCP 协议** — 连接外部 MCP 服务器以扩展工具能力

@@ -179,10 +179,7 @@ pub fn run() {
 
             // Initialize MCP Registry (initially empty, populated by background task)
             let mcp_registry = Arc::new(McpRegistry::new());
-            let mcp_tools: Arc<std::sync::Mutex<Vec<agent::ToolDefinition>>> =
-                Arc::new(std::sync::Mutex::new(Vec::new()));
             app.manage::<Arc<McpRegistry>>(mcp_registry.clone());
-            app.manage::<Arc<std::sync::Mutex<Vec<agent::ToolDefinition>>>>(mcp_tools.clone());
 
             // Initialize Cloud Agent task manager (persisted to disk so tasks
             // survive restarts; interrupted tasks can be resumed)
@@ -233,7 +230,6 @@ pub fn run() {
 
             // Spawn background task to connect to configured MCP servers
             let mcp_registry_bg = mcp_registry.clone();
-            let mcp_tools_bg = mcp_tools.clone();
             let mcp_servers_path = config_path.join("mcp_servers.json");
             tauri::async_runtime::spawn(async move {
                 tokio::time::sleep(Duration::from_secs(1)).await;
@@ -258,26 +254,6 @@ pub fn run() {
                     }
                 }
 
-                // Populate MCP tool definitions for the agent to merge
-                let mcp_schemas = mcp_registry_bg.get_tool_schemas().await;
-                let tools: Vec<agent::ToolDefinition> = mcp_schemas
-                    .iter()
-                    .filter_map(|schema| {
-                        let func = schema.get("function")?;
-                        Some(agent::ToolDefinition {
-                            name: func.get("name")?.as_str()?.to_string(),
-                            description: func.get("description")?.as_str()?.to_string(),
-                            parameters: func.get("parameters")?.clone(),
-                        })
-                    })
-                    .collect();
-
-                if !tools.is_empty() {
-                    log::info!("[MCP] {} MCP tools available for agents", tools.len());
-                    if let Ok(mut guard) = mcp_tools_bg.lock() {
-                        *guard = tools;
-                    }
-                }
             });
 
             // Background self-tuning loop — inert unless tuning.auto_tune_enabled
@@ -410,6 +386,9 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::config::test_agent_permission,
             commands::config::get_settings,
+            commands::config::probe_model,
+            commands::config::preview_project_rules,
+            commands::config::validate_tool_hooks,
             commands::config::update_settings,
             commands::config::get_app_logs,
             commands::config::get_log_path,
@@ -468,6 +447,7 @@ pub fn run() {
             commands::search::get_index_stats,
             commands::search_replace::search_in_files,
             commands::search_replace::replace_in_files,
+            commands::eval::live::cancel_live_eval,
             commands::eval::live::run_live_eval,
             commands::eval::list_eval_fixtures,
             commands::eval::run_eval_suite,

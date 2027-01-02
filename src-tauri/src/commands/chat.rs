@@ -761,18 +761,17 @@ pub async fn send_message(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .or_else(|| settings.project_paths.first().cloned());
-    let project_instructions = {
-        if let Some(ref pp) = effective_project_path {
-            let file_path = std::path::Path::new(pp)
-                .join(".neocoder")
-                .join("instructions.md");
-            std::fs::read_to_string(&file_path)
-                .ok()
-                .filter(|c| !c.trim().is_empty())
-        } else {
-            None
-        }
-    };
+    let rule_targets: Vec<_> = context_files
+        .iter()
+        .flatten()
+        .map(|f| parse_context_file_ref(f).0.to_owned())
+        .chain(context_folders.iter().flatten().cloned())
+        .collect();
+    let project_instructions = super::config::project_instructions(
+        &settings,
+        effective_project_path.as_deref(),
+        &rule_targets,
+    );
 
     // ── Agent 模式 ──
     if is_agent {
@@ -864,7 +863,10 @@ pub async fn send_message(
 
         // ── Shared agent spawn pipeline (cancel/pause registration, execution,
         // result persistence, dreaming) — also used by resume_agent ──
-        let settings_snapshot = settings.clone();
+        let mut settings_snapshot = settings.clone();
+        if let Some(rules) = project_instructions {
+            settings_snapshot.custom_instructions.push_str(&rules);
+        }
         return spawn_agent_pipeline(
             app,
             &chat_state,
@@ -915,7 +917,7 @@ pub async fn send_message(
     let app_clone = app.clone();
     let session_id_clone = session_id.clone();
     let provider = settings.llm_provider.clone();
-    let api_key = settings.api_key.clone();
+    let (base_url, api_key) = settings.chat_endpoint();
     let chat_model = settings.chat_model.clone();
 
     let base_prompt = match mode {
@@ -934,7 +936,6 @@ pub async fn send_message(
         system_prompt.push_str(rag);
     }
     if let Some(ref instructions) = project_instructions {
-        system_prompt.push_str("\n\n## Project Instructions\n\n");
         system_prompt.push_str(instructions);
     }
 
@@ -963,7 +964,7 @@ pub async fn send_message(
         let result = llm::stream_chat(
             &provider,
             &api_key,
-            None,
+            base_url.as_deref(),
             request,
             |token| {
                 // Accumulate tokens for later persistence
@@ -1081,7 +1082,7 @@ pub(crate) async fn spawn_agent_pipeline(
         None => begin_session_run(&app, &session_id)?,
     };
     let provider = settings.llm_provider.clone();
-    let api_key = settings.api_key.clone();
+    let (base_url, api_key) = settings.chat_endpoint();
     let chat_model = settings.chat_model.clone();
 
     // Determine which agent to use
@@ -1095,24 +1096,10 @@ pub(crate) async fn spawn_agent_pipeline(
             crate::agent::definition::find_agent(registry.inner(), &effective_agent_id)
         });
 
-    // Load custom instructions from settings + .neocoder/instructions.md
+    // Includes the approved project rules for this run.
     let mut custom_instructions = String::new();
     if !settings.custom_instructions.trim().is_empty() {
         custom_instructions.push_str(&settings.custom_instructions);
-    }
-    // Try loading project-level instructions
-    if let Some(ref pp) = project_path {
-        let file_path = std::path::Path::new(pp)
-            .join(".neocoder")
-            .join("instructions.md");
-        if let Ok(content) = std::fs::read_to_string(&file_path)
-            && !content.trim().is_empty()
-        {
-            if !custom_instructions.is_empty() {
-                custom_instructions.push_str("\n\n");
-            }
-            custom_instructions.push_str(&content);
-        }
     }
     // Inject memory context (MEMORY.md + recent notes)
     if !agent_memory_context.is_empty() {
@@ -1128,7 +1115,13 @@ pub(crate) async fn spawn_agent_pipeline(
     };
 
     // ── P0-2: Pre-flight validation ──
-    if api_key.trim().is_empty() && !matches!(provider, crate::config::LlmProvider::Ollama) {
+    if base_url.is_some() {
+        settings.chat_engine(4096)?;
+    }
+    if base_url.is_none()
+        && api_key.trim().is_empty()
+        && !matches!(provider, crate::config::LlmProvider::Ollama)
+    {
         return Err("No API key configured. Please set your API key in Settings.".to_string());
     }
     if chat_model.trim().is_empty() {
@@ -1187,6 +1180,7 @@ pub(crate) async fn spawn_agent_pipeline(
         let session_id2 = session_id.clone();
         let provider2 = provider.clone();
         let api_key2 = api_key.clone();
+        let base_url2 = base_url.clone();
         let chat_model2 = chat_model.clone();
         let project_path2 = project_path.clone();
         let custom_instructions2 = custom_instructions.clone();
@@ -1200,7 +1194,7 @@ pub(crate) async fn spawn_agent_pipeline(
                 &messages,
                 &provider2,
                 &api_key2,
-                None,
+                base_url2.as_deref(),
                 &chat_model2,
                 project_path2.as_deref(),
                 custom_instructions2,
@@ -1426,6 +1420,11 @@ pub async fn resume_session(
     // Snapshot settings for the pipeline, with this session's /model /effort
     // overrides applied (same rule as send_message: patch a fresh clone once).
     let mut settings_snapshot = settings.read().await.clone();
+    if let Some(rules) =
+        super::config::project_instructions(&settings_snapshot, project_path.as_deref(), &[])
+    {
+        settings_snapshot.custom_instructions.push_str(&rules);
+    }
     crate::commands::slash::apply_session_overrides(
         &chat_state,
         &session_id,

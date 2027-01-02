@@ -658,12 +658,13 @@ impl MemoryManager {
         // ── LLM Router: local model preferred, remote fallback ──
         let local_available =
             crate::llm::health::is_ollama_running(&settings.local_model.base_url).await;
+        let (base_url, api_key) = settings.chat_endpoint();
         let route = crate::llm::LlmRouter::route(
             crate::llm::TaskType::Dreaming,
             &settings.local_model,
             local_available,
             &settings.llm_provider,
-            &settings.api_key,
+            &api_key,
             &settings.chat_model,
         );
         let route_used = format!("{:?}/{}", route.provider, route.model);
@@ -697,7 +698,7 @@ impl MemoryManager {
         match crate::llm::stream_chat(
             &route.provider,
             &route.api_key,
-            route.base_url.as_deref(),
+            route.base_url.as_deref().or(base_url.as_deref()),
             request,
             on_token,
             None,
@@ -793,12 +794,13 @@ impl MemoryManager {
 
         let local_available =
             crate::llm::health::is_ollama_running(&settings.local_model.base_url).await;
+        let (base_url, api_key) = settings.chat_endpoint();
         let route = crate::llm::LlmRouter::route(
             crate::llm::TaskType::Dreaming,
             &settings.local_model,
             local_available,
             &settings.llm_provider,
-            &settings.api_key,
+            &api_key,
             &settings.chat_model,
         );
 
@@ -830,7 +832,7 @@ impl MemoryManager {
         crate::llm::stream_chat(
             &route.provider,
             &route.api_key,
-            route.base_url.as_deref(),
+            route.base_url.as_deref().or(base_url.as_deref()),
             request,
             on_token,
             None,

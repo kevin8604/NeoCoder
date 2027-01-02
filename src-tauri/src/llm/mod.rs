@@ -156,28 +156,16 @@ pub async fn stream_chat(
     mut on_token: impl FnMut(String) -> Result<(), String>,
     cancel: Option<CancelFlag>,
 ) -> Result<(), String> {
-    match provider {
-        LlmProvider::OpenAI => {
-            stream_openai_chat(api_key, base_url, request, &mut on_token, cancel).await
-        }
-        LlmProvider::DeepSeek => {
-            let b = base_url.unwrap_or_else(|| provider.default_base_url());
-            stream_openai_chat(api_key, Some(b), request, &mut on_token, cancel).await
-        }
-        LlmProvider::Anthropic => {
-            stream_anthropic_chat(api_key, base_url, request, &mut on_token, cancel).await
-        }
-        LlmProvider::Ollama => {
-            stream_ollama_chat(
-                api_key,
-                base_url.unwrap_or("http://localhost:11434"),
-                request,
-                &mut on_token,
-                cancel,
-            )
-            .await
-        }
+    // Preserve the desktop's separate [THINKING] event channel.
+    if matches!(provider, LlmProvider::Anthropic)
+        && request.thinking_enabled
+        && request.thinking_budget > 0
+    {
+        return stream_anthropic_chat(api_key, base_url, request, &mut on_token, cancel).await;
     }
+    stream_chat_with_tools(provider, api_key, base_url, request, &[], cancel, on_token)
+        .await
+        .map(|_| ())
 }
 
 // ─── OpenAI ─────────────────────────────────────────────────────────────────
@@ -253,115 +241,6 @@ async fn stream_openai_fim(
         }
     }
 
-    Ok(())
-}
-
-async fn stream_openai_chat(
-    api_key: &str,
-    base_url: Option<&str>,
-    request: ChatRequestParams,
-    on_token: &mut impl FnMut(String) -> Result<(), String>,
-    cancel: Option<CancelFlag>,
-) -> Result<(), String> {
-    let base = base_url.unwrap_or("https://api.openai.com/v1");
-    let url = format!("{}/chat/completions", base);
-
-    log::info!(
-        "[LLM] stream_chat: model={}, url={}, messages={}",
-        request.model,
-        url,
-        request.messages.len()
-    );
-    let stream_start = std::time::Instant::now();
-
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(180))
-        .build()
-        .map_err(|e| format!("Failed to create HTTP client: {}", e))?;
-
-    let mut api_messages = vec![serde_json::json!({
-        "role": "system",
-        "content": request.system,
-    })];
-
-    for msg in &request.messages {
-        api_messages.push(serde_json::json!({
-            "role": msg.role,
-            "content": msg.content,
-        }));
-    }
-
-    let body = serde_json::json!({
-        "model": request.model,
-        "messages": api_messages,
-        "max_tokens": request.max_tokens,
-        "temperature": request.temperature,
-        "stream": true,
-    });
-
-    let response = client
-        .post(&url)
-        .header("Authorization", format!("Bearer {}", api_key))
-        .json(&body)
-        .send()
-        .await
-        .map_err(|e| format!("API request failed: {}", e))?;
-
-    if !response.status().is_success() {
-        let status = response.status();
-        let text = response.text().await.unwrap_or_default();
-        log::error!(
-            "[LLM] stream_chat FAILED: status={}, body={}",
-            status,
-            text.chars().take(500).collect::<String>()
-        );
-        return Err(format!("OpenAI API error ({}): {}", status, text));
-    }
-
-    let mut stream = response.bytes_stream();
-    let mut buffer = String::new();
-    let mut token_count = 0u32;
-
-    while let Some(chunk) = stream.next().await {
-        if let Some(ref cancel) = cancel
-            && cancel.load(Ordering::Relaxed)
-        {
-            log::info!("[LLM] stream_chat cancelled after {} tokens", token_count);
-            return Err("Cancelled".to_string());
-        }
-        let chunk = chunk.map_err(|e| format!("Stream error: {}", e))?;
-        buffer.push_str(&String::from_utf8_lossy(&chunk));
-
-        while let Some(pos) = buffer.find('\n') {
-            let line = buffer[..pos].trim().to_string();
-            buffer = buffer[pos + 1..].to_string();
-
-            if line.is_empty() || line.starts_with(':') {
-                continue;
-            }
-            if line == "data: [DONE]" {
-                log::info!(
-                    "[LLM] stream_chat completed: {} tokens, elapsed={}ms",
-                    token_count,
-                    stream_start.elapsed().as_millis()
-                );
-                return Ok(());
-            }
-            if let Some(data) = line.strip_prefix("data: ")
-                && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(data)
-                && let Some(delta) = parsed["choices"][0]["delta"]["content"].as_str()
-            {
-                token_count += 1;
-                on_token(delta.to_string())?;
-            }
-        }
-    }
-
-    log::info!(
-        "[LLM] stream_chat ended (no DONE signal): {} tokens, elapsed={}ms",
-        token_count,
-        stream_start.elapsed().as_millis()
-    );
     Ok(())
 }
 
@@ -578,94 +457,6 @@ async fn stream_ollama_fim(
     Ok(())
 }
 
-async fn stream_ollama_chat(
-    _api_key: &str,
-    base_url: &str,
-    request: ChatRequestParams,
-    on_token: &mut impl FnMut(String) -> Result<(), String>,
-    cancel: Option<CancelFlag>,
-) -> Result<(), String> {
-    let url = format!("{}/api/chat", base_url);
-
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(180))
-        .build()
-        .map_err(|e| format!("Failed to create HTTP client: {}", e))?;
-
-    let mut api_messages = vec![serde_json::json!({
-        "role": "system",
-        "content": request.system,
-    })];
-
-    for msg in &request.messages {
-        api_messages.push(serde_json::json!({
-            "role": msg.role,
-            "content": msg.content,
-        }));
-    }
-
-    let body = serde_json::json!({
-        "model": request.model,
-        "messages": api_messages,
-        "stream": true,
-        "options": {
-            "temperature": request.temperature,
-            "num_predict": request.max_tokens,
-        }
-    });
-
-    let response = client
-        .post(&url)
-        .json(&body)
-        .send()
-        .await
-        .map_err(|e| format!("Ollama request failed: {}", e))?;
-
-    if !response.status().is_success() {
-        let status = response.status();
-        let text = response.text().await.unwrap_or_default();
-        return Err(format!("Ollama error ({}): {}", status, text));
-    }
-
-    let mut stream = response.bytes_stream();
-    let mut buffer = String::new();
-
-    while let Some(chunk) = stream.next().await {
-        if let Some(ref cancel) = cancel
-            && cancel.load(Ordering::Relaxed)
-        {
-            return Err("Cancelled".to_string());
-        }
-        let chunk = chunk.map_err(|e| format!("Stream error: {}", e))?;
-        buffer.push_str(&String::from_utf8_lossy(&chunk));
-
-        while let Some(pos) = buffer.find('\n') {
-            let line = buffer[..pos].trim().to_string();
-            buffer = buffer[pos + 1..].to_string();
-
-            if line.is_empty() {
-                continue;
-            }
-            if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&line) {
-                if parsed
-                    .get("done")
-                    .and_then(|d| d.as_bool())
-                    .unwrap_or(false)
-                {
-                    return Ok(());
-                }
-                if let Some(msg) = parsed.get("message")
-                    && let Some(content) = msg["content"].as_str()
-                {
-                    on_token(content.to_string())?;
-                }
-            }
-        }
-    }
-
-    Ok(())
-}
-
 // ─── Embeddings ──────────────────────────────────────────────────────────────
 
 /// Generate embeddings for a batch of texts using the configured provider.
@@ -800,12 +591,7 @@ async fn embed_ollama(
     Ok(embeddings)
 }
 
-#[derive(Debug)]
-pub struct ToolCallRequest {
-    pub id: String,
-    pub name: String,
-    pub arguments: serde_json::Value,
-}
+pub use neocoder_headless::engine::Call as ToolCallRequest;
 
 /// Token usage statistics from LLM API response
 #[derive(Debug, Clone, Default, serde::Serialize)]
@@ -829,6 +615,18 @@ pub enum LlmResponse {
     },
 }
 
+impl LlmProvider {
+    pub fn engine_provider(&self) -> neocoder_headless::Provider {
+        use neocoder_headless::Provider;
+        match self {
+            Self::OpenAI => Provider::OpenAI,
+            Self::Anthropic => Provider::Anthropic,
+            Self::DeepSeek => Provider::DeepSeek,
+            Self::Ollama => Provider::Ollama,
+        }
+    }
+}
+
 pub async fn chat_with_tools(
     provider: &LlmProvider,
     api_key: &str,
@@ -837,191 +635,18 @@ pub async fn chat_with_tools(
     tools: &[serde_json::Value],
     cancel: Option<CancelFlag>,
 ) -> Result<(LlmResponse, Option<TokenUsage>), String> {
-    match provider {
-        LlmProvider::OpenAI => {
-            chat_with_tools_openai(api_key, base_url, request, tools, cancel).await
-        }
-        LlmProvider::DeepSeek => {
-            let b = base_url.unwrap_or_else(|| provider.default_base_url());
-            chat_with_tools_openai(api_key, Some(b), request, tools, cancel).await
-        }
-        LlmProvider::Ollama => Err("Ollama tool calling not yet supported".to_string()),
-        LlmProvider::Anthropic => Err("Anthropic tool calling not yet supported".to_string()),
-    }
-}
-pub async fn chat_with_tools_openai(
-    api_key: &str,
-    base_url: Option<&str>,
-    request: ChatRequestParams,
-    tools: &[serde_json::Value],
-    cancel: Option<CancelFlag>,
-) -> Result<(LlmResponse, Option<TokenUsage>), String> {
-    let real_base_url = base_url.unwrap_or("https://api.openai.com/v1");
-    let url = format!("{}/chat/completions", real_base_url);
-
-    log::info!(
-        "[LLM] chat_with_tools: model={}, url={}, messages={}, tools={}",
-        request.model,
-        url,
-        request.messages.len(),
-        tools.len()
-    );
-    let request_start = std::time::Instant::now();
-
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(180))
-        .build()
-        .map_err(|e| format!("Failed to create HTTP client: {}", e))?;
-
-    let mut api_message = vec![serde_json::json!({
-        "role": "system",
-        "content": request.system,
-    })];
-
-    let sanitized = sanitize_messages(&request.messages);
-    for msg in &sanitized {
-        let mut json_msg = serde_json::json!({
-            "role": msg.role,
-            "content": msg.content,
-        });
-        if let Some(ref tc) = msg.tool_calls {
-            json_msg["tool_calls"] = tc.clone();
-        }
-        if let Some(ref tcid) = msg.tool_call_id {
-            json_msg["tool_call_id"] = serde_json::Value::String(tcid.clone());
-        }
-        api_message.push(json_msg);
-    }
-
-    let mut body = serde_json::json!({
-        "model": request.model,
-        "messages": api_message,
-        "stream": false,
-        "tool_choice": "auto",
-    });
-
-    if !tools.is_empty() {
-        body["tools"] = serde_json::Value::Array(tools.to_vec());
-    }
-
-    // Use tokio::select! to make the HTTP request cancellable
-    let response = if let Some(ref cancel_flag) = cancel {
-        tokio::select! {
-            result = client
-                .post(&url)
-                .header("Authorization", format!("Bearer {}", api_key))
-                .json(&body)
-                .send() => {
-                result.map_err(|e| format!("Chat request failed: {}", e))?
-            }
-            _ = async {
-                loop {
-                    tokio::time::sleep(Duration::from_millis(200)).await;
-                    if cancel_flag.load(Ordering::Relaxed) {
-                        break;
-                    }
-                }
-            } => {
-                return Err("Cancelled by user".to_string());
-            }
-        }
-    } else {
-        client
-            .post(&url)
-            .header("Authorization", format!("Bearer {}", api_key))
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| format!("Chat request failed: {}", e))?
-    };
-
-    if !response.status().is_success() {
-        let status = response.status();
-        let text = response.text().await.unwrap_or_default();
-        log::error!(
-            "[LLM] chat_with_tools FAILED: status={}, body={}, elapsed={}ms",
-            status,
-            text.chars().take(500).collect::<String>(),
-            request_start.elapsed().as_millis()
-        );
-        return Err(format!("Chat request failed ({}): {}", status, text));
-    }
-
-    let data = response.json::<serde_json::Value>().await.map_err(|e| {
-        log::error!("[LLM] Failed to parse response JSON: {}", e);
-        format!("Failed to parse chat response: {}", e)
-    })?;
-
-    let message = &data["choices"][0]["message"];
-    let elapsed_ms = request_start.elapsed().as_millis();
-
-    // Parse token usage from API response
-    let usage = data.get("usage").map(|u| {
-        // Cached-prompt tokens are reported under different keys per provider.
-        let cached = u["prompt_tokens_details"]["cached_tokens"]
-            .as_u64()
-            .or_else(|| u["prompt_cache_hit_tokens"].as_u64())
-            .or_else(|| u["cache_read_input_tokens"].as_u64())
-            .unwrap_or(0) as usize;
-        TokenUsage {
-            prompt_tokens: u["prompt_tokens"].as_u64().unwrap_or(0) as usize,
-            completion_tokens: u["completion_tokens"].as_u64().unwrap_or(0) as usize,
-            total_tokens: u["total_tokens"].as_u64().unwrap_or(0) as usize,
-            cached_tokens: cached,
-        }
-    });
-    if let Some(ref u) = usage {
-        log::info!(
-            "[LLM] Token usage: prompt={}, completion={}, total={}, cached={}",
-            u.prompt_tokens,
-            u.completion_tokens,
-            u.total_tokens,
-            u.cached_tokens
-        );
-    }
-
-    // 检查是否有 tool_calls
-    if let Some(tool_calls) = message["tool_calls"].as_array() {
-        let mut calls = Vec::new();
-        for tc in tool_calls {
-            let args_str = tc["function"]["arguments"].as_str().unwrap_or("{}");
-            let args: serde_json::Value =
-                serde_json::from_str(args_str).unwrap_or(serde_json::json!({}));
-
-            calls.push(ToolCallRequest {
-                id: tc["id"].as_str().unwrap_or("").to_string(),
-                name: tc["function"]["name"].as_str().unwrap_or("").to_string(),
-                arguments: args,
-            });
-        }
-        let content = message["content"].as_str().map(|s| s.to_string());
-        log::info!(
-            "[LLM] chat_with_tools OK: {} tool_calls, elapsed={}ms",
-            calls.len(),
-            elapsed_ms
-        );
-        Ok((LlmResponse::ToolCalls { calls, content }, usage))
-    } else {
-        // 纯文本回复
-        let content = message["content"].as_str().unwrap_or("").to_string();
-        log::info!(
-            "[LLM] chat_with_tools OK: text ({} chars), elapsed={}ms",
-            content.len(),
-            elapsed_ms
-        );
-        Ok((LlmResponse::Text(content), usage))
-    }
+    model_turn(
+        provider,
+        api_key,
+        base_url,
+        request,
+        tools,
+        cancel,
+        None::<&mut fn(String) -> Result<(), String>>,
+    )
+    .await
 }
 
-/// Streaming version of `chat_with_tools` — emits text tokens in real time via callback,
-/// while accumulating tool_call chunks for a complete response at the end.
-///
-/// The OpenAI streaming format sends `delta` objects:
-/// - Text: `{"choices":[{"delta":{"content":"token"}}]}`
-/// - Tool calls: `{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"...","function":{"name":"...","arguments":"..."}}]}}]}`
-///
-/// Text tokens are forwarded to `on_token` immediately; tool_call argument fragments are
-/// accumulated per-index and assembled into complete `ToolCallRequest` objects at `[DONE]`.
 pub async fn stream_chat_with_tools(
     provider: &LlmProvider,
     api_key: &str,
@@ -1031,255 +656,79 @@ pub async fn stream_chat_with_tools(
     cancel: Option<CancelFlag>,
     mut on_token: impl FnMut(String) -> Result<(), String>,
 ) -> Result<(LlmResponse, Option<TokenUsage>), String> {
-    match provider {
-        LlmProvider::OpenAI | LlmProvider::DeepSeek => {
-            let b = base_url.unwrap_or_else(|| provider.default_base_url());
-            stream_chat_with_tools_openai(api_key, Some(b), request, tools, cancel, &mut on_token)
-                .await
-        }
-        LlmProvider::Ollama => Err("Ollama streaming tool calling not yet supported".to_string()),
-        LlmProvider::Anthropic => {
-            Err("Anthropic streaming tool calling not yet supported".to_string())
-        }
-    }
+    model_turn(
+        provider,
+        api_key,
+        base_url,
+        request,
+        tools,
+        cancel,
+        Some(&mut on_token),
+    )
+    .await
 }
 
-async fn stream_chat_with_tools_openai(
+async fn model_turn(
+    provider: &LlmProvider,
     api_key: &str,
     base_url: Option<&str>,
     request: ChatRequestParams,
     tools: &[serde_json::Value],
     cancel: Option<CancelFlag>,
-    on_token: &mut impl FnMut(String) -> Result<(), String>,
+    mut token: Option<&mut impl FnMut(String) -> Result<(), String>>,
 ) -> Result<(LlmResponse, Option<TokenUsage>), String> {
-    let real_base_url = base_url.unwrap_or("https://api.openai.com/v1");
-    let url = format!("{}/chat/completions", real_base_url);
-
-    log::info!(
-        "[LLM] stream_chat_with_tools: model={}, url={}, messages={}, tools={}",
+    use neocoder_headless::{Model, engine::Request};
+    let model = Model::new(
+        provider.engine_provider(),
+        api_key.into(),
+        base_url,
         request.model,
-        url,
-        request.messages.len(),
-        tools.len()
-    );
-    let request_start = std::time::Instant::now();
-
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(180))
-        .build()
-        .map_err(|e| format!("Failed to create HTTP client: {}", e))?;
-
-    let mut api_message = vec![serde_json::json!({
-        "role": "system",
-        "content": request.system,
-    })];
-
-    let sanitized = sanitize_messages(&request.messages);
-    for msg in &sanitized {
-        let mut json_msg = serde_json::json!({
-            "role": msg.role,
-            "content": msg.content,
-        });
-        if let Some(ref tc) = msg.tool_calls {
-            json_msg["tool_calls"] = tc.clone();
-        }
-        if let Some(ref tcid) = msg.tool_call_id {
-            json_msg["tool_call_id"] = serde_json::Value::String(tcid.clone());
-        }
-        api_message.push(json_msg);
-    }
-
-    let mut body = serde_json::json!({
-        "model": request.model,
-        "messages": api_message,
-        "stream": true,
-        "tool_choice": "auto",
-    });
-
-    if !tools.is_empty() {
-        body["tools"] = serde_json::Value::Array(tools.to_vec());
-    }
-
-    let response = if let Some(ref cancel_flag) = cancel {
-        tokio::select! {
-            result = client
-                .post(&url)
-                .header("Authorization", format!("Bearer {}", api_key))
-                .json(&body)
-                .send() => {
-                result.map_err(|e| format!("Chat request failed: {}", e))?
-            }
-            _ = async {
-                loop {
-                    tokio::time::sleep(Duration::from_millis(200)).await;
-                    if cancel_flag.load(Ordering::Relaxed) {
-                        break;
-                    }
-                }
-            } => {
-                return Err("Cancelled by user".to_string());
-            }
-        }
-    } else {
-        client
-            .post(&url)
-            .header("Authorization", format!("Bearer {}", api_key))
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| format!("Chat request failed: {}", e))?
+        request.max_tokens,
+        180,
+    )?;
+    let messages = sanitize_messages(&request.messages)
+        .iter()
+        .map(|m| serde_json::json!(m))
+        .collect::<Vec<_>>();
+    let req = Request {
+        system: &request.system,
+        messages: &messages,
+        tools,
+        temperature: request.temperature,
+        stream: token.is_some(),
     };
-
-    if !response.status().is_success() {
-        let status = response.status();
-        let text = response.text().await.unwrap_or_default();
-        log::error!(
-            "[LLM] stream_chat_with_tools FAILED: status={}, body={}, elapsed={}ms",
-            status,
-            text.chars().take(500).collect::<String>(),
-            request_start.elapsed().as_millis()
-        );
-        return Err(format!("Chat request failed ({}): {}", status, text));
-    }
-
-    let mut stream = response.bytes_stream();
-    let mut buffer = String::new();
-    let mut token_count = 0u32;
-
-    // Accumulate text content streamed in real time
-    let mut accumulated_text = String::new();
-    // Accumulate tool calls by index: (id, name, arguments)
-    // Using a Vec indexed by tool_calls[].index
-    let mut tc_accumulation: Vec<(String, String, String)> = Vec::new();
-
-    while let Some(chunk) = stream.next().await {
-        if let Some(ref cancel_flag) = cancel
-            && cancel_flag.load(Ordering::Relaxed)
-        {
-            log::info!(
-                "[LLM] stream_chat_with_tools cancelled after {} tokens",
-                token_count
-            );
-            return Err("Cancelled by user".to_string());
-        }
-        let chunk = chunk.map_err(|e| format!("Stream error: {}", e))?;
-        buffer.push_str(&String::from_utf8_lossy(&chunk));
-
-        while let Some(pos) = buffer.find('\n') {
-            let line = buffer[..pos].trim().to_string();
-            buffer = buffer[pos + 1..].to_string();
-
-            if line.is_empty() || line.starts_with(':') {
-                continue;
+    let cancelled = async {
+        if let Some(flag) = cancel {
+            while !flag.load(Ordering::Relaxed) {
+                tokio::time::sleep(Duration::from_millis(75)).await;
             }
-            if line == "data: [DONE]" {
-                let elapsed_ms = request_start.elapsed().as_millis();
-                log::info!(
-                    "[LLM] stream_chat_with_tools completed: {} tokens, elapsed={}ms",
-                    token_count,
-                    elapsed_ms
-                );
-
-                // Decide: tool calls or plain text?
-                if !tc_accumulation.is_empty() {
-                    let calls: Vec<ToolCallRequest> = tc_accumulation
-                        .into_iter()
-                        .map(|(id, name, args_str)| {
-                            let arguments: serde_json::Value =
-                                serde_json::from_str(&args_str).unwrap_or(serde_json::json!({}));
-                            ToolCallRequest {
-                                id,
-                                name,
-                                arguments,
-                            }
-                        })
-                        .collect();
-                    let content = if accumulated_text.is_empty() {
-                        None
-                    } else {
-                        Some(accumulated_text)
-                    };
-                    log::info!(
-                        "[LLM] stream_chat_with_tools OK: {} tool_calls, elapsed={}ms",
-                        calls.len(),
-                        elapsed_ms
-                    );
-                    return Ok((LlmResponse::ToolCalls { calls, content }, None));
-                } else {
-                    log::info!(
-                        "[LLM] stream_chat_with_tools OK: text ({} chars), elapsed={}ms",
-                        accumulated_text.len(),
-                        elapsed_ms
-                    );
-                    return Ok((LlmResponse::Text(accumulated_text), None));
-                }
-            }
-            if let Some(data) = line.strip_prefix("data: ")
-                && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(data)
-            {
-                let delta = &parsed["choices"][0]["delta"];
-
-                // Text content token — emit immediately
-                if let Some(text) = delta["content"].as_str()
-                    && !text.is_empty()
-                {
-                    token_count += 1;
-                    accumulated_text.push_str(text);
-                    let _ = on_token(text.to_string());
-                }
-
-                // Tool call chunk — accumulate by index
-                if let Some(tc_array) = delta["tool_calls"].as_array() {
-                    for tc in tc_array {
-                        let idx = tc["index"].as_u64().unwrap_or(0) as usize;
-                        // Ensure slot exists
-                        while tc_accumulation.len() <= idx {
-                            tc_accumulation.push((String::new(), String::new(), String::new()));
-                        }
-                        if let Some(id) = tc["id"].as_str() {
-                            tc_accumulation[idx].0 = id.to_string();
-                        }
-                        if let Some(name) = tc["function"]["name"].as_str() {
-                            tc_accumulation[idx].1.push_str(name);
-                        }
-                        if let Some(args) = tc["function"]["arguments"].as_str() {
-                            tc_accumulation[idx].2.push_str(args);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // Stream ended without [DONE] — still return what we accumulated
-    let elapsed_ms = request_start.elapsed().as_millis();
-    log::info!(
-        "[LLM] stream_chat_with_tools ended (no DONE signal): {} tokens, elapsed={}ms",
-        token_count,
-        elapsed_ms
-    );
-    if !tc_accumulation.is_empty() {
-        let calls: Vec<ToolCallRequest> = tc_accumulation
-            .into_iter()
-            .map(|(id, name, args_str)| {
-                let arguments: serde_json::Value =
-                    serde_json::from_str(&args_str).unwrap_or(serde_json::json!({}));
-                ToolCallRequest {
-                    id,
-                    name,
-                    arguments,
-                }
-            })
-            .collect();
-        let content = if accumulated_text.is_empty() {
-            None
         } else {
-            Some(accumulated_text)
-        };
-        Ok((LlmResponse::ToolCalls { calls, content }, None))
+            std::future::pending::<()>().await;
+        }
+    };
+    let turn = tokio::select! {
+        biased;
+        _=cancelled=>return Err("Request cancelled".into()),
+        result=model.turn(req,|s|match token.as_mut(){Some(cb)=>cb(s.into()),None=>Ok(())})=>result?,
+    };
+    let prompt_tokens = turn.input_tokens as usize;
+    let completion_tokens = turn.output_tokens.unwrap_or(0) as usize;
+    let total_tokens = prompt_tokens.saturating_add(completion_tokens);
+    let usage = (total_tokens > 0).then_some(TokenUsage {
+        prompt_tokens,
+        completion_tokens,
+        total_tokens,
+        cached_tokens: turn.cached_tokens as usize,
+    });
+    let response = if turn.calls.is_empty() {
+        LlmResponse::Text(turn.text)
     } else {
-        Ok((LlmResponse::Text(accumulated_text), None))
-    }
+        LlmResponse::ToolCalls {
+            calls: turn.calls,
+            content: (!turn.text.is_empty()).then_some(turn.text),
+        }
+    };
+    Ok((response, usage))
 }
 
 /// Sanitize messages for OpenAI/DeepSeek API compatibility.
@@ -1351,4 +800,74 @@ pub fn sanitize_messages(messages: &[ChatMessage]) -> Vec<ChatMessage> {
     }
 
     result
+}
+
+#[cfg(test)]
+mod engine_tests {
+    use super::*;
+    use std::io::{Read, Write};
+
+    #[tokio::test]
+    async fn native_tool_turn_preserves_usage_and_arguments() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut reader = std::io::BufReader::new(&mut socket);
+            let mut size = 0;
+            loop {
+                let mut header = String::new();
+                assert!(std::io::BufRead::read_line(&mut reader, &mut header).unwrap() > 0);
+                if header.trim().is_empty() {
+                    break;
+                }
+                if let Some(len) = header.to_ascii_lowercase().strip_prefix("content-length:") {
+                    size = len.trim().parse::<usize>().unwrap();
+                }
+            }
+            let mut buf = vec![0; size];
+            reader.read_exact(&mut buf).unwrap();
+            let req: serde_json::Value = serde_json::from_slice(&buf).unwrap();
+            assert_eq!(req["stream"], false);
+            assert_eq!(req["tools"][0]["name"], "inspect");
+            let body = r#"{"content":[{"type":"tool_use","id":"t1","name":"inspect","input":{"line":3}}],"usage":{"input_tokens":12,"output_tokens":9,"cache_read_input_tokens":2}}"#;
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        });
+        let request = ChatRequestParams {
+            model: "demo".into(),
+            messages: vec![ChatMessage::text("user", "test")],
+            system: "Test".into(),
+            max_tokens: 256,
+            temperature: 0.,
+            thinking_enabled: false,
+            thinking_budget: 0,
+        };
+        let tools = [
+            serde_json::json!({"type":"function","function":{"name":"inspect","description":"inspect line","parameters":{"type":"object"}}}),
+        ];
+        let (result, usage) = chat_with_tools(
+            &LlmProvider::Anthropic,
+            "",
+            Some(&url),
+            request,
+            &tools,
+            None,
+        )
+        .await
+        .unwrap();
+        server.join().unwrap();
+        let LlmResponse::ToolCalls { calls, .. } = result else {
+            panic!("missing tool")
+        };
+        assert_eq!(calls[0].arguments["line"], 3);
+        assert_eq!(usage.unwrap().cached_tokens, 2);
+    }
 }

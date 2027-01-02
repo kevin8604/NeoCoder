@@ -442,49 +442,24 @@ impl AgentInstance {
         agent_def: Option<&AgentDefinition>,
         memory_context: Option<String>,
     ) -> Self {
-        let all_tool_definitions = get_tools(Some(&app));
+        let mut all_tool_definitions = get_tools(Some(&app));
         let executor = tools::build_executor();
-
-        // Register MCP tool wrappers into the executor (so they can be executed)
-        if let Some(mcp_registry) = app.try_state::<Arc<crate::mcp::client::McpRegistry>>() {
-            let registry = mcp_registry.inner().clone();
-            if let Some(mcp_tools_state) =
-                app.try_state::<Arc<std::sync::Mutex<Vec<ToolDefinition>>>>()
-                && let Ok(guard) = mcp_tools_state.lock()
-            {
-                for tool_def in guard.iter() {
-                    let wrapper = crate::mcp::tool_bridge::McpToolWrapper::new(
-                        tool_def.name.clone(),
-                        crate::mcp::McpToolDef {
-                            name: tool_def.name.clone(),
-                            description: tool_def.description.clone(),
-                            input_schema: tool_def.parameters.clone(),
-                        },
-                        registry.clone(),
-                    );
-                    executor.register_raw(tool_def.name.clone(), Arc::new(wrapper));
-                }
-                log::info!("[Agent] Registered {} MCP tool wrappers", guard.len());
+        if let Some(registry) = app.try_state::<Arc<crate::mcp::client::McpRegistry>>() {
+            for (key, def, generation) in registry.catalog(project_path.as_deref()) {
+                all_tool_definitions.push(ToolDefinition {
+                    name: key.clone(),
+                    description: def.description.clone(),
+                    parameters: def.input_schema.clone(),
+                });
+                let wrapper = crate::mcp::tool_bridge::McpToolWrapper::new(
+                    key.clone(),
+                    def,
+                    registry.inner().clone(),
+                    generation,
+                );
+                executor.register_raw(key, Arc::new(wrapper));
             }
         }
-
-        // Merge MCP tools (discovered in background) into the tool list
-        let mcp_tools: Vec<ToolDefinition> = {
-            let arc_clone = app
-                .try_state::<Arc<std::sync::Mutex<Vec<ToolDefinition>>>>()
-                .map(|s| s.inner().clone());
-            if let Some(arc) = arc_clone {
-                arc.lock().ok().map(|g| g.clone()).unwrap_or_default()
-            } else {
-                Vec::new()
-            }
-        };
-
-        let all_tool_definitions: Vec<ToolDefinition> = {
-            let mut merged = all_tool_definitions;
-            merged.extend(mcp_tools);
-            merged
-        };
         let indexer = crate::commands::search::scoped_index(&app, project_path.as_deref());
         let question_awaiters = app
             .try_state::<QuestionAwaiters>()
@@ -494,11 +469,11 @@ impl AgentInstance {
         // NOTE: block_in_place is needed because AgentInstance::new() may be called
         // from inside tokio::spawn, where blocking_read() would otherwise panic with
         // "Cannot block the current thread from within a runtime".
-        let sandbox_config = app
+        let (sandbox_config, tool_hooks) = app
             .try_state::<Arc<RwLock<crate::config::AppSettings>>>()
             .map(|s| {
                 let guard = tokio::task::block_in_place(|| s.blocking_read());
-                guard.sandbox.clone()
+                (guard.sandbox.clone(), guard.tool_hooks.clone())
             })
             .unwrap_or_default();
 
@@ -602,6 +577,7 @@ impl AgentInstance {
             file_snapshot_store.clone(),
             hook_config_dir,
             Some(sandbox.clone()),
+            tool_hooks,
         );
 
         let context_window = crate::config::model_context_window(&chat_model);
@@ -1814,7 +1790,10 @@ impl AgentInstance {
                         let read_only_indices: Vec<usize> = tool_calls
                             .iter()
                             .enumerate()
-                            .filter(|(_, tc)| is_read_only_tool(&tc.name))
+                            .filter(|(_, tc)| {
+                                is_read_only_tool(&tc.name)
+                                    && self.hook_manager.can_preexecute(&tc.name)
+                            })
                             .map(|(i, _)| i)
                             .collect();
 
@@ -3611,23 +3590,11 @@ impl AgentInstance {
         };
         let mut prompt = base;
 
-        // Inject PROJECT_RULES.md from project root
+        // Approved project rules arrive with the custom instructions for this run.
         if let Some(ref pp) = self.tool_ctx.project_path {
             if crate::commands::worktree::is_managed(Some(pp)) {
                 prompt.push_str(&format!("\n\nWork in the isolated Git worktree at {pp}. Use paths relative to this root. Do not switch branches or edit another checkout."));
             }
-            let rules_path = std::path::Path::new(pp).join("PROJECT_RULES.md");
-            if rules_path.exists()
-                && let Ok(content) = std::fs::read_to_string(&rules_path)
-            {
-                let trimmed = content.trim();
-                if !trimmed.is_empty() {
-                    prompt.push_str("\n\n## Project Rules\n\n");
-                    prompt.push_str(trimmed);
-                    prompt.push_str("\n\n---\nFollow the above project rules strictly.\n");
-                }
-            }
-
             // Detect dominant languages and append language-specific tips
             let lang_hints = Self::detect_project_languages(pp);
             if !lang_hints.is_empty() {

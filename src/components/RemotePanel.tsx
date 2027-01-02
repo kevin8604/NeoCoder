@@ -1,3 +1,4 @@
+import {connectorDraft,insertDraft,type IssueSummary} from "./previewLogic";
 import RepositoryAccounts from "./RepositoryAccounts";
 import CiPanel from "./CiPanel";
 import {signal} from "./workflowStore";
@@ -11,7 +12,7 @@ import { ArrowUpFromLine, GitPullRequest, RefreshCw, Copy } from "lucide-react";
 
 export type Remote = { host?:string;account?:string|null;name: string; destination: string; slug: string | null; provider: "gitlab"|"github"|"gitee"|null };
 type Props = {
-  launch:Launch; fix:Fix;
+  launch:Launch; fix:Fix; close:()=>void;
   sessionId: string; project: string; branch: string; commit: string; base: string; title: string;
   locked: boolean; dirty: boolean; merging: boolean; setWriting: (v: boolean) => void;
 };
@@ -61,7 +62,7 @@ export default function RemotePanel(p: Props) {
         </select>
         <strong>{remote.destination}</strong>
       </div>
-      <Repository key={name} {...p} remote={remote} pending={pending} setPending={setPending}/>
+      <Repository key={JSON.stringify([name,remote.destination,remote.account,p.sessionId,revision])} {...p} remote={remote} pending={pending} setPending={setPending}/>
     </> : <p>{pending ? "读取远端配置…" : "没有可用的远端。请使用 Git 配置 HTTPS 或 SSH 推送地址。"}</p>}
   </div>;
 }
@@ -83,6 +84,8 @@ function Repository(p: Props & {remote: Remote; pending: boolean; setPending: (v
   const [ci,setCi] = useState<CI>();
   const [report,setReport] = useState<Report>();
   const [number,setNumber] = useState("");
+  const [issue,setIssue] = useState("");
+  const [issueDraft,setIssueDraft] = useState("");
   const [base,setBase] = useState(p.branch === p.base ? "" : p.base);
   const [title,setTitle] = useState(p.title);
   const [description,setDescription] = useState("");
@@ -184,6 +187,27 @@ function Repository(p: Props & {remote: Remote; pending: boolean; setPending: (v
     {notice && <p role="status" className="plus">{notice}</p>}
     {error && <p role="alert" className="minus">{error}</p>}
     {!remote.slug ? <p>如需访问私有 GitHub 或 GitLab，请先在企业仓库与账号中配置对应主机。</p> : <>
+      <details className="issue-connector">
+        <summary>从 {platform} Issue 导入对话草稿</summary>
+        <p>只读取当前仓库的单个 Issue。请检查并删除敏感内容，填入对话后仍需手动发送。</p>
+        <div className="remote-line">
+          <input aria-label="Issue 编号" value={issue} disabled={pending} maxLength={20}
+            placeholder={gitee?"如 IA1B2":"如 123"} onChange={e=>{setIssue(e.target.value);setIssueDraft("");}}/>
+          <button disabled={pending || !issue.trim()} onClick={()=>run(async()=>{
+            const item=await send<IssueSummary>({kind:"issue",number:issue.trim()});
+            setIssueDraft(connectorDraft(watchTitle+" #"+item.number,
+              item.title+" ("+item.state+")\n"+item.body));
+          })}>只读导入</button>
+        </div>
+        {issueDraft && <>
+          <textarea rows={6} aria-label="Issue 草稿" value={issueDraft} onChange={e=>setIssueDraft(e.target.value)}/>
+          <button disabled={pending} onClick={()=>{
+            if(insertDraft(p.sessionId,issueDraft)){p.close();}
+            else setError("请在对应任务打开对话，或手动复制草稿。");
+          }}>填入对话</button>
+          <button onClick={()=>setIssueDraft("")}>清除草稿</button>
+        </>}
+      </details>
       <div className="remote-line remote-search">
         <button disabled={pending} onClick={() => run(async () => {
           setCi(undefined);

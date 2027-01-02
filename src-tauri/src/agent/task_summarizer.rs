@@ -103,7 +103,7 @@ pub async fn summarize_task_progress_if_needed(
     max_context_tokens: usize,
     provider: &LlmProvider,
     api_key: &str,
-    _base_url: Option<&str>,
+    base_url: Option<&str>,
     model: &str,
     local: &LocalModelConfig,
 ) -> SummarizeOutcome {
@@ -207,7 +207,7 @@ pub async fn summarize_task_progress_if_needed(
     let mut summary = match llm::chat_with_tools(
         &route.provider,
         &route.api_key,
-        route.base_url.as_deref(),
+        route.base_url.as_deref().or(base_url),
         request,
         &[],
         None,

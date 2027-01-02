@@ -7,7 +7,7 @@
 use std::sync::Arc;
 use tauri::{Manager, State};
 
-use crate::agent::ToolDefinition;
+static CONFIG: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 use crate::mcp::McpServerConfig;
 use crate::mcp::client::McpRegistry;
 
@@ -19,6 +19,7 @@ pub struct McpServerStatus {
     pub args: Vec<String>,
     pub enabled: bool,
     pub connected: bool,
+    pub project: Option<String>,
     pub tool_count: usize,
 }
 
@@ -31,14 +32,7 @@ pub async fn list_mcp_servers(
     let config_path = app.path().app_config_dir().map_err(|e| e.to_string())?;
     let servers_path = config_path.join("mcp_servers.json");
 
-    let configs: Vec<McpServerConfig> = if servers_path.exists() {
-        let content = std::fs::read_to_string(&servers_path)
-            .map_err(|e| format!("Failed to read mcp_servers.json: {}", e))?;
-        serde_json::from_str(&content).unwrap_or_default()
-    } else {
-        vec![]
-    };
-
+    let configs = load(&servers_path)?;
     let connected = mcp_registry.list_connected_servers().await;
 
     let mut statuses = Vec::new();
@@ -52,6 +46,7 @@ pub async fn list_mcp_servers(
 
         statuses.push(McpServerStatus {
             name: cfg.name,
+            project: cfg.project,
             command: cfg.command,
             args: cfg.args,
             enabled: cfg.enabled,
@@ -67,61 +62,30 @@ pub async fn list_mcp_servers(
 pub async fn connect_mcp_server(
     app: tauri::AppHandle,
     mcp_registry: State<'_, Arc<McpRegistry>>,
-    mcp_tools_state: State<'_, Arc<std::sync::Mutex<Vec<ToolDefinition>>>>,
     config: McpServerConfig,
 ) -> Result<usize, String> {
     let server_name = config.name.clone();
 
-    // Connect via registry
-    let tool_count = mcp_registry.connect(config.clone()).await?;
-
-    // Save to mcp_servers.json
-    let config_path = app.path().app_config_dir().map_err(|e| e.to_string())?;
-    let servers_path = config_path.join("mcp_servers.json");
-
-    let mut configs: Vec<McpServerConfig> = if servers_path.exists() {
-        let content = std::fs::read_to_string(&servers_path).unwrap_or_default();
-        serde_json::from_str(&content).unwrap_or_default()
-    } else {
-        vec![]
-    };
-
-    // Update or insert config
-    if let Some(existing) = configs.iter_mut().find(|c| c.name == server_name) {
-        *existing = config;
-    } else {
-        configs.push(config);
-    }
-
-    let json = serde_json::to_string_pretty(&configs)
-        .map_err(|e| format!("Failed to serialize config: {}", e))?;
-    std::fs::write(&servers_path, json)
-        .map_err(|e| format!("Failed to write mcp_servers.json: {}", e))?;
-
-    // Update MCP tool definitions for future agent instances
-    let schemas = mcp_registry.get_tool_schemas().await;
-    let tools: Vec<ToolDefinition> = schemas
+    let _guard = CONFIG.lock().await;
+    let path = app
+        .path()
+        .app_config_dir()
+        .map_err(|e| e.to_string())?
+        .join("mcp_servers.json");
+    let mut configs = load(&path)?;
+    if configs
         .iter()
-        .filter_map(|schema| {
-            let func = schema.get("function")?;
-            Some(ToolDefinition {
-                name: func.get("name")?.as_str()?.to_string(),
-                description: func.get("description")?.as_str()?.to_string(),
-                parameters: func.get("parameters")?.clone(),
-            })
-        })
-        .collect();
-
-    log::info!(
-        "[MCP] Connected to '{}', {} tools available",
-        server_name,
-        tool_count
-    );
-
-    if let Ok(mut guard) = mcp_tools_state.lock() {
-        *guard = tools;
+        .any(|c| c.name == server_name && c.project != config.project)
+    {
+        return Err("不能覆盖其他作用域的 MCP 服务".into());
     }
-
+    let tool_count = mcp_registry.connect(config.clone()).await?;
+    configs.retain(|c| c.name != server_name);
+    configs.push(config);
+    if let Err(e) = save(&path, &configs) {
+        let _ = mcp_registry.disconnect(&server_name).await;
+        return Err(e);
+    }
     Ok(tool_count)
 }
 
@@ -130,49 +94,35 @@ pub async fn connect_mcp_server(
 pub async fn disconnect_mcp_server(
     app: tauri::AppHandle,
     mcp_registry: State<'_, Arc<McpRegistry>>,
-    mcp_tools_state: State<'_, Arc<std::sync::Mutex<Vec<ToolDefinition>>>>,
     server_name: String,
 ) -> Result<usize, String> {
-    // A saved server may be offline, e.g. when it failed to start on launch.
-    let removed = if mcp_registry.is_connected(&server_name).await {
-        mcp_registry.disconnect(&server_name).await?
+    let _guard = CONFIG.lock().await;
+    let path = app
+        .path()
+        .app_config_dir()
+        .map_err(|e| e.to_string())?
+        .join("mcp_servers.json");
+    let mut configs = load(&path)?;
+    configs.retain(|c| c.name != server_name);
+    save(&path, &configs)?;
+    if mcp_registry.is_connected(&server_name).await {
+        mcp_registry.disconnect(&server_name).await
     } else {
-        0
-    };
-
-    // Update config file
-    let config_path = app.path().app_config_dir().map_err(|e| e.to_string())?;
-    let servers_path = config_path.join("mcp_servers.json");
-
-    if servers_path.exists() {
-        let content = std::fs::read_to_string(&servers_path).map_err(|e| e.to_string())?;
-        let configs: Vec<McpServerConfig> = serde_json::from_str(&content).map_err(|e| e.to_string())?;
-        let updated: Vec<_> = configs
-            .into_iter()
-            .filter(|c| c.name != server_name)
-            .collect();
-        let json = serde_json::to_string_pretty(&updated)
-            .map_err(|e| format!("Failed to serialize: {}", e))?;
-        std::fs::write(&servers_path, json).map_err(|e| format!("Failed to write: {}", e))?;
+        Ok(0)
     }
-
-    // Update MCP tool definitions
-    let schemas = mcp_registry.get_tool_schemas().await;
-    let tools: Vec<ToolDefinition> = schemas
-        .iter()
-        .filter_map(|schema| {
-            let func = schema.get("function")?;
-            Some(ToolDefinition {
-                name: func.get("name")?.as_str()?.to_string(),
-                description: func.get("description")?.as_str()?.to_string(),
-                parameters: func.get("parameters")?.clone(),
-            })
-        })
-        .collect();
-
-    if let Ok(mut guard) = mcp_tools_state.lock() {
-        *guard = tools;
+}
+fn load(path: &std::path::Path) -> Result<Vec<McpServerConfig>, String> {
+    match std::fs::read(path) {
+        Ok(raw) => serde_json::from_slice(&raw).map_err(|_| "MCP 配置损坏，已停止写入".into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(vec![]),
+        Err(e) => Err(e.to_string()),
     }
-
-    Ok(removed)
+}
+fn save(path: &std::path::Path, configs: &[McpServerConfig]) -> Result<(), String> {
+    let mut file = tempfile::NamedTempFile::new_in(path.parent().ok_or("MCP 配置路径无效")?)
+        .map_err(|e| e.to_string())?;
+    serde_json::to_writer_pretty(&mut file, configs).map_err(|e| e.to_string())?;
+    file.as_file().sync_all().map_err(|e| e.to_string())?;
+    file.persist(path).map_err(|e| e.to_string())?;
+    Ok(())
 }

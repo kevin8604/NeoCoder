@@ -17,8 +17,8 @@ type Summary = {
   ahead: number; behind: number; blocked: string | null; staged: string | null;
 };
 type Props = {
-  launch:Launch; id: string; project: string; title: string; isolated: boolean; locked: boolean; dirty: boolean;
-  close: () => void; refresh: () => void; archive: () => void; open: (path: string,line?:number) => void; fix:Fix; repair?:Repair;
+  launch?:Launch; id: string; project: string; title: string; isolated: boolean; locked: boolean; dirty: boolean;
+  close: () => void; refresh: () => void; archive?: () => void; open?: (path: string,line?:number) => void; fix?:Fix; repair?:Repair;
 };
 
 export default function DeliveryPanel(p: Props) {
@@ -102,7 +102,7 @@ export default function DeliveryPanel(p: Props) {
         {branch ? c.added === null ? <small>二进制</small> :
           <><b className="plus">+{c.added}</b><b className="minus">−{c.removed}</b></> :
           <>
-            <button disabled={pending || writing} onClick={() => { p.close(); p.open(data!.root + "/" + c.path); }}>打开</button>
+            {p.open && <button disabled={pending || writing} onClick={() => { p.close(); p.open?.(data!.root + "/" + c.path); }}>打开</button>}
             {p.isolated && (c.conflict ? merging && <>
               <button disabled={disabled} onClick={() => apply("ours", c.path)}>采用任务</button>
               <button disabled={disabled} onClick={() => apply("theirs", c.path)}>采用目标</button>
@@ -125,20 +125,20 @@ export default function DeliveryPanel(p: Props) {
   return <dialog className="delivery" ref={dialog} aria-label="任务变更" onCancel={e => { e.preventDefault(); if (!writing) p.close(); }}>
     <header><GitMerge size={18}/><strong>任务变更 · Git 与 PR</strong><span>{p.title}</span>
       <button disabled={pending || writing} aria-pressed={!remote} onClick={()=>setRemote(false)}>本地</button>
-      <button disabled={pending || writing || !data} aria-pressed={remote} onClick={()=>setRemote(true)}>远端与 PR</button>
+      {p.launch && p.fix && <button disabled={pending || writing || !data} aria-pressed={remote} onClick={()=>setRemote(true)}>远端与 PR</button>}
       {!remote && <button disabled={pending || writing} title="刷新" onClick={() => { setError(""); setNotice(""); void load(); }}><RefreshCw size={16} className={pending ? "spin" : ""}/></button>}
       <button disabled={writing} title="关闭" onClick={p.close}><X size={17}/></button>
     </header>
-    {remote && data && h && <section>
-      <RemotePanel launch={p.launch} {...args} fix={p.fix} branch={data.name} commit={h.source} base={h.branch} title={p.title}
+    {remote && p.launch && p.fix && data && h && <section>
+      <RemotePanel close={p.close} launch={p.launch} {...args} fix={p.fix} branch={data.name} commit={h.source} base={h.branch} title={p.title}
         locked={p.locked} merging={merging} dirty={p.dirty || !!data.changes.length} setWriting={setWriting}/>
     </section>}
     <section hidden={remote}>
       {error && <p role="alert" className="minus">{error}</p>}
       {notice && !error && <p role="status" className="plus">{notice}</p>}
       <History target={args}/>
-      <AuditPanel target={args} isolated={p.isolated} repair={p.repair} fix={p.fix}
-        disabled={disabled || merging} setWriting={setWriting} open={(path,line)=>{p.close();p.open(path,line);}}/>
+      {p.fix && <AuditPanel target={args} isolated={p.isolated} repair={p.repair} fix={p.fix}
+        disabled={disabled || merging} setWriting={setWriting} open={(path,line)=>{p.close();p.open?.(path,line);}}/>}
       {data && h && <>
         <div className="delivery-ref"><GitBranch size={15}/><strong>{data.name || "HEAD"}</strong><code>{h.source.slice(0,8)}</code>
           {p.isolated && <>→ <strong>{h.branch || "HEAD"}</strong><code>{h.target.slice(0,8)}</code></>}
@@ -167,7 +167,7 @@ export default function DeliveryPanel(p: Props) {
       {!data && pending && <p>正在读取 Git 变更…</p>}
     </section>
     {!remote && <footer>
-      <button disabled={pending || writing || p.locked || merging} onClick={p.archive}><Archive size={15}/>归档</button>
+      {p.archive && <button disabled={pending || writing || p.locked || merging} onClick={p.archive}><Archive size={15}/>归档</button>}
       <span className="warn">{writing ? "正在更新 Git 状态…" : p.isolated && reason}</span>
       {p.isolated && data && (merging ?
         <><button disabled={disabled} onClick={() => apply("abort")}>中止合并</button>

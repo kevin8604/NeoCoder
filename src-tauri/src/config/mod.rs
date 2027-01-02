@@ -32,6 +32,8 @@ pub struct AppSettings {
     pub llm_provider: LlmProvider,
     pub completion_model: String,
     pub chat_model: String,
+    #[serde(default)]
+    pub openai_chat_base_url: String,
     pub embedding_model: String,
     /// Fast/cheap model for simple tasks (Ask mode, summaries). Falls back to chat_model if empty.
     #[serde(default)]
@@ -61,6 +63,10 @@ pub struct AppSettings {
     /// Sandbox security configuration
     #[serde(default)]
     pub sandbox: SandboxConfig,
+    #[serde(default)]
+    pub project_rules: Vec<neocoder_headless::rules::Grants>,
+    #[serde(default)]
+    pub tool_hooks: neocoder_headless::hooks::Rules,
     /// Max LLM API calls per session (0 = unlimited)
     #[serde(default = "default_max_api_calls")]
     pub max_api_calls_per_session: u32,
@@ -327,7 +333,7 @@ fn default_a2a_port() -> u16 {
     41234
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 #[derive(Default)]
 pub enum LlmProvider {
@@ -424,6 +430,7 @@ impl Default for AppSettings {
             llm_provider: LlmProvider::default(),
             completion_model: "deepseek-chat".to_string(),
             chat_model: "deepseek-chat".to_string(),
+            openai_chat_base_url: String::new(),
             embedding_model: "text-embedding-3-small".to_string(),
             fast_model: "deepseek-chat".to_string(),
             model_routing_enabled: false,
@@ -446,6 +453,8 @@ impl Default for AppSettings {
             theme: Theme::Dark,
             keybindings: Keybindings::Default,
             sandbox: SandboxConfig::default(),
+            project_rules: Vec::new(),
+            tool_hooks: Default::default(),
             max_api_calls_per_session: default_max_api_calls(),
             loop_no_progress_threshold: default_loop_no_progress(),
             loop_ping_pong_cycles: default_loop_ping_pong(),
@@ -478,6 +487,33 @@ pub struct ProviderConfig {
 }
 
 impl AppSettings {
+    /// A custom host must never inherit the built-in provider's bearer token.
+    pub fn chat_endpoint(&self) -> (Option<String>, String) {
+        match self.llm_provider {
+            LlmProvider::OpenAI if !self.openai_chat_base_url.trim().is_empty() => (
+                Some(self.openai_chat_base_url.trim().to_owned()),
+                std::env::var("NEOCODER_ENDPOINT_KEY").unwrap_or_default(),
+            ),
+            LlmProvider::Ollama => (
+                Some(self.local_model.base_url.trim().to_owned()),
+                String::new(),
+            ),
+            _ => (None, self.api_key.clone()),
+        }
+    }
+
+    pub fn chat_engine(&self, max_tokens: u32) -> Result<neocoder_headless::Model, String> {
+        let (base, key) = self.chat_endpoint();
+        neocoder_headless::Model::new(
+            self.llm_provider.engine_provider(),
+            key,
+            base.as_deref(),
+            self.chat_model.clone(),
+            max_tokens,
+            180,
+        )
+    }
+
     pub fn provider_config(&self) -> ProviderConfig {
         match self.llm_provider {
             LlmProvider::OpenAI => ProviderConfig {

@@ -1,3 +1,5 @@
+import ProjectRules, {type RuleGrant} from "./ProjectRules";
+import ToolHookEditor, {type ToolRule} from "./ToolHookEditor";
 import { useState, useEffect, useRef } from "react";
 import { Search, Plug, Bot, Zap } from "lucide-react";
 import {
@@ -115,12 +117,14 @@ interface SettingsData {
   llm_provider: string;
   completion_model: string;
   chat_model: string;
+  openai_chat_base_url?: string;
   embedding_model: string;
   fast_model: string;
   model_routing_enabled: boolean;
   thinking_enabled: boolean;
   thinking_budget: number;
   api_key: string;
+  api_key_encrypted?: string | null;
   completion_enabled: boolean;
   trigger_debounce_ms: number;
   max_context_tokens: number;
@@ -172,6 +176,8 @@ interface SettingsData {
   a2a_agents?: A2aAgentConfig[];
   // ── Sandbox / permissions ──
   sandbox: SandboxConfig;
+  project_rules?:RuleGrant[];
+  tool_hooks?:ToolRule[];
 }
 
 function PermissionTest({sandbox,project}:{sandbox:SandboxConfig;project:string}) {
@@ -618,7 +624,7 @@ export default function Settings({project=""}:{project?:string}) {
       try {
         const { invoke } = await import("@tauri-apps/api/core");
         const s = await invoke<SettingsData>("get_settings");
-        setSettings(s);
+        setSettings({ ...s, api_key: s.api_key ?? "" });
         // Apply theme from saved settings
         const t = s.theme === "Light" ? "light" : "dark";
         document.documentElement.setAttribute("data-theme", t);
@@ -655,6 +661,35 @@ export default function Settings({project=""}:{project?:string}) {
       });
     }
   }, [logOpen]);
+
+  const [probing, setProbing] = useState(false);
+  const [probe, setProbe] = useState("");
+  const revision = useRef(0);
+  useEffect(() => {
+    revision.current++;
+    setProbe("");
+  }, [settings.llm_provider, settings.chat_model, settings.openai_chat_base_url,
+      settings.local_model.base_url, settings.api_key, settings.api_key_encrypted]);
+
+  async function probeModel() {
+    const current = revision.current;
+    setProbing(true);
+    setProbe("");
+    try {
+      const { invoke } = await import("@tauri-apps/api/core");
+      const r = await invoke<{stream: boolean; text: boolean; tool_call: boolean;
+        tool_result: boolean; warning?: string}>("probe_model", { settings });
+      const status = (ok: boolean) => ok ? "通过" : "未确认";
+      if (current === revision.current) setProbe([
+        "流式 " + status(r.stream), "文本 " + status(r.text),
+        "工具调用 " + status(r.tool_call), "结果回传 " + status(r.tool_result), r.warning,
+      ].filter(Boolean).join(" · "));
+    } catch (error) {
+      if (current === revision.current) setProbe("检测失败 " + String(error));
+    } finally {
+      setProbing(false);
+    }
+  }
 
   async function handleSave() {
     try {
@@ -745,10 +780,16 @@ export default function Settings({project=""}:{project?:string}) {
         <input
           className="settings-input"
           type="password"
-          placeholder="sk-..."
+          placeholder={settings.api_key_encrypted ? "留空沿用同一服务的已保存密钥" : "输入 API Key"}
           value={settings.api_key}
           onChange={(e) => update("api_key", e.target.value)}
         />
+        {settings.api_key_encrypted && (
+          <button type="button" className="settings-btn"
+            onClick={() => setSettings(prev => ({ ...prev, api_key: "", api_key_encrypted: null }))}>
+            保存时清除密钥
+          </button>
+        )}
       </div>
 
       <div className="settings-group">
@@ -766,6 +807,25 @@ export default function Settings({project=""}:{project?:string}) {
         </div>
       </div>
 
+      {settings.llm_provider === "openai" && (
+        <div className="settings-group">
+          <label htmlFor="chat-endpoint">自定义 OpenAI 兼容地址（聊天和 Agent）</label>
+          <input id="chat-endpoint" className="settings-input"
+            placeholder="留空使用默认服务，或填写 https://host/v1"
+            value={settings.openai_chat_base_url ?? ""}
+            onChange={e => update("openai_chat_base_url", e.target.value)} />
+          <small>自定义地址只读取 NEOCODER_ENDPOINT_KEY。本机 HTTP 可免密。</small>
+        </div>
+      )}
+      {settings.llm_provider === "ollama" && (
+        <div className="settings-group">
+          <label htmlFor="ollama-endpoint">Ollama 地址</label>
+          <input id="ollama-endpoint" className="settings-input"
+            value={settings.local_model.base_url}
+            onChange={e => update("local_model", { ...settings.local_model, base_url: e.target.value })} />
+        </div>
+      )}
+
       <div className="settings-group">
         <label>Chat Model</label>
         <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
@@ -778,6 +838,14 @@ export default function Settings({project=""}:{project?:string}) {
           <span style={{ fontSize: 11, color: "#8b949e", whiteSpace: "nowrap" }}>
             ctx: {modelContextWindow(settings.chat_model)}
           </span>
+        </div>
+        <div style={{ marginTop: 8 }}>
+          <button type="button" className="settings-btn" onClick={probeModel}
+            disabled={probing || !settings.chat_model.trim()}>
+            {probing ? "检测中…" : "检测模型能力"}
+          </button>
+          <small> 最多发出两次模型请求，可能计费。不会读取项目。</small>
+          <div role="status">{probe}</div>
         </div>
       </div>
 
@@ -938,6 +1006,9 @@ export default function Settings({project=""}:{project?:string}) {
       {/* ── Sandbox / Permissions ── */}
       <div className="settings-group" style={{ borderTop: "1px solid var(--border, #30363d)", paddingTop: 12, marginTop: 8 }}>
         <label>Sandbox / 权限策略</label>
+        <ProjectRules key={project} project={project} sandbox={settings.sandbox}
+          grants={settings.project_rules ?? []} onChange={value=>update("project_rules",value)}/>
+        <ToolHookEditor rules={settings.tool_hooks ?? []} onChange={rules=>update("tool_hooks",rules)}/>
         <PermissionTest project={project} sandbox={settings.sandbox}/>
         <p>保存后对新 Agent 任务生效。只读与工作区模式禁止终端、网络工具、MCP 和子任务调度，保护敏感文件，优先于自动允许列表。模型请求与手动终端独立。</p>
 
@@ -1489,6 +1560,7 @@ export default function Settings({project=""}:{project?:string}) {
                     />
                     <div style={{ flex: 1, minWidth: 0 }}>
                       <div style={{ fontWeight: 600, color: "#cdd6f4" }}>{server.name}</div>
+                      <small>{server.project ? "项目 · " + server.project : "全局服务"}</small>
                       <div style={{ fontSize: 10, color: "#888", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                         {server.command} {server.args.join(" ")}
                       </div>

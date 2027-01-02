@@ -153,7 +153,7 @@ pub async fn edit_inline(
     };
 
     let provider = settings.llm_provider.clone();
-    let api_key = settings.api_key.clone();
+    let (base_url, api_key) = settings.chat_endpoint();
 
     // Accumulate streamed tokens
     let full_text = Arc::new(std::sync::Mutex::new(String::new()));
@@ -163,7 +163,7 @@ pub async fn edit_inline(
     let result = llm::stream_chat(
         &provider,
         &api_key,
-        None,
+        base_url.as_deref(),
         chat_request,
         |token| {
             if let Ok(mut buf) = full_text_clone.lock() {

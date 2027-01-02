@@ -1061,7 +1061,9 @@ function App() {
             <Settings project={root}/>
           </ToolView>
           <ToolView active={activeView === "cloud"}>
-            <CloudAgentPanel />
+            <CloudAgentPanel active={activeView==="cloud"} project={project} sessionId={scope.id}
+              dirty={Object.values(tabs).some(group=>group.some(file=>file.content!==file.saved))}
+              refresh={()=>{for(const file of tabs[project || ""] || [])void refreshOpenFile(file.path).catch(()=>{});}}/>
           </ToolView>
           {projectPath && <ToolView active={activeView === "checkpoints"} release>
               <CheckpointPanel key={scope.id} sessionId={scope.id} projectPath={projectPath} />

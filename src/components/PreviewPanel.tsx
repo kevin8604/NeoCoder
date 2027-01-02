@@ -3,13 +3,13 @@ import { invoke } from "@tauri-apps/api/core";
 import { Eye, MousePointer2, RefreshCw, Monitor, Tablet, Smartphone, Square, Play } from "lucide-react";
 import { queue } from "./queueStore";
 import { latestJob } from "./taskQueue";
-import { compareIssues, framePoint, diagnose, localAddress, mergeEvents, redact, type Signal } from "./previewLogic";
+import { connectorDraft, insertDraft, type PageSummary, compareIssues, framePoint, diagnose, localAddress, mergeEvents, redact, type Signal } from "./previewLogic";
 import "./preview.css";
 
 type Props={project:string;session:string;active:boolean;openFile:(path:string,line:number)=>void;chat:()=>void};
 type ElementInfo={tag:string;id:string;classes:string[];source:string;text:string;style:string;rect:number[]};
 type Hit={file:string;relative:string;line:number;preview:string};
-type Frame={image:string;events:Signal[]};
+type Frame={image:string;events:Signal[];reads:string[]};
 const sizes=[[1280,800],[768,960],[390,844]];
 const closeBrowser=(key:string)=>invoke("preview_close",{key}).catch(()=>{});
 const rpc=<T,>(key:string,action:object)=>invoke<T>("preview_action",{key,action});
@@ -35,6 +35,18 @@ export default function PreviewPanel({project,session,active,openFile,chat}:Prop
   const generation=useRef(0);
   const [check,setCheck]=useState("");
   const [draft,setDraft]=useState("");
+  const [reads,setReads]=useState<string[]>([]);
+  const [reading,setReading]=useState(false);
+  async function summarizePage(){
+    if(!key || reading || !window.confirm("允许一次性读取当前预览的页面标题及可见标题列表？将生成可编辑草稿，可能包含隐私信息。"))return;
+    setReading(true);
+    try{
+      const data=await rpc<PageSummary>(key,{type:"snapshot",confirmed:true});
+      if(handles.current.browser===key && handles.current.alive){
+        setDraft(connectorDraft(data.origin,[data.title,...data.headings].join("\n")));
+      }
+    }catch(e){fail(e)}finally{setReading(false)}
+  }
   const handles=useRef({alive:true,server:"",browser:"",selection:0});
   const job=latestJob(useSyncExternalStore(queue.subscribe,queue.snapshot).jobs,session);
   const lastPhase=useRef(job?.phase);
@@ -46,7 +58,7 @@ export default function PreviewPanel({project,session,active,openFile,chat}:Prop
   }
   function close(){
     if(handles.current.browser)void closeBrowser(handles.current.browser);
-    generation.current++;setBefore(undefined);setCheck("");handles.current.browser="";setKey("");setFrame("");clearSelection();
+    setReads([]);setDraft("");generation.current++;setBefore(undefined);setCheck("");handles.current.browser="";setKey("");setFrame("");clearSelection();
   }
   async function connect(address:string){
     setBusy(true);setError("");close();setEvents([]);setCheck("");setDraft("");
@@ -114,6 +126,7 @@ export default function PreviewPanel({project,session,active,openFile,chat}:Prop
         const data=await rpc<Frame>(key,{type:"frame"});
         if(!live)return;
         if(expected!==generation.current){timer=window.setTimeout(poll,200);return;}
+        setReads(data.reads);
         if(data.events.length)setEvents(old=>mergeEvents(old,data.events));
         setFrame("data:image/jpeg;base64,"+data.image);
         timer=window.setTimeout(poll,document.hidden?2000:320);
@@ -185,6 +198,7 @@ export default function PreviewPanel({project,session,active,openFile,chat}:Prop
       <button title="刷新" disabled={!key} onClick={reload}><RefreshCw size={14}/></button>
       {[Monitor,Tablet,Smartphone].map((Icon,i)=><button key={i} title={sizes[i].join(" × ")} aria-pressed={i===device}
         onClick={()=>{clearSelection();setDevice(i);action({type:"resize",width:sizes[i][0],height:sizes[i][1]})}}><Icon size={15}/></button>)}
+      <button disabled={!key||reading||!!draft} onClick={summarizePage}>读取页面摘要</button>
       <button title="点选页面元素" disabled={!key} aria-pressed={picking} onClick={()=>setPicking(!picking)}><MousePointer2 size={14}/>选取</button>
     </nav>
     {error && <p role="alert">{error}</p>}
@@ -222,9 +236,11 @@ export default function PreviewPanel({project,session,active,openFile,chat}:Prop
         <div key={i}><b>{e.kind} × {e.count}</b><pre>{e.text} {e.url}</pre>{tab==="诊断" && <p>{diagnose(e)}</p>}</div>)}
     </article>
     {(picked || issues.length>0) && <button onClick={compose}>生成调试草稿</button>}
+    {reads.length>0 && <details><summary>本次连接读取记录（{reads.length}）</summary>
+      {reads.map((line,i)=><p key={i}>{line}</p>)}</details>}
     {draft && <footer><textarea aria-label="调试草稿" value={draft} rows={5} onChange={e=>setDraft(e.target.value)}/>
       <small>请检查敏感信息。仅填入当前会话，由你发送。</small>
-      <button disabled={!session} onClick={()=>{window.dispatchEvent(new CustomEvent("neocoder-preview-draft",{detail:{session,draft}}));setDraft("");chat()}}>填入对话</button>
+      <button disabled={!session} onClick={()=>{if(insertDraft(session,draft)){setDraft("");chat()}else setError("请先打开对应任务的对话")}}>填入对话</button>
       <button onClick={()=>setDraft("")}>取消</button></footer>}
   </section>
 }

@@ -6,6 +6,7 @@
 
 use crate::llm;
 use futures_util::FutureExt;
+use neocoder_headless::hooks::{Action, Event, Rules};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -120,6 +121,7 @@ pub trait LifecycleHook: Send + Sync {
 
 /// Manages an ordered list of lifecycle hooks and executes them in sequence.
 pub struct HookManager {
+    rules: Rules,
     hooks: Vec<Arc<dyn LifecycleHook>>,
 }
 
@@ -131,9 +133,15 @@ impl Default for HookManager {
 
 impl HookManager {
     pub fn new() -> Self {
-        Self { hooks: Vec::new() }
+        Self {
+            hooks: Vec::new(),
+            rules: Rules::default(),
+        }
     }
 
+    pub fn can_preexecute(&self, name: &str) -> bool {
+        self.rules.matching(name, Event::Before).next().is_none()
+    }
     /// Register a hook. Hooks execute in registration order.
     pub fn register(&mut self, hook: impl LifecycleHook + 'static) {
         self.hooks.push(Arc::new(hook));
@@ -281,8 +289,28 @@ impl LifecycleHook for SnapshotHook {
 /// Requests user confirmation for destructive tools and sandbox policy matches.
 pub struct ConfirmHook;
 
+#[derive(Clone, serde::Serialize)]
+pub struct PendingApproval {
+    session_id: String,
+    confirm_id: String,
+    tool_name: String,
+    description: String,
+}
+static PENDING: std::sync::LazyLock<std::sync::Mutex<HashMap<String, PendingApproval>>> =
+    std::sync::LazyLock::new(Default::default);
+pub(crate) fn pending_for(session: &str) -> Vec<PendingApproval> {
+    PENDING
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .values()
+        .filter(|a| a.session_id == session)
+        .cloned()
+        .collect()
+}
+
 /// Removes a pending confirmation on every exit path, including cancellation.
 struct ConfirmWaiterGuard {
+    app: Option<tauri::AppHandle>,
     awaiters: crate::agent::ConfirmAwaiters,
     confirm_id: String,
 }
@@ -294,6 +322,19 @@ impl Drop for ConfirmWaiterGuard {
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         map.remove(&self.confirm_id);
+        drop(map);
+        let approval = PENDING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.confirm_id);
+        if let (Some(app), Some(approval)) = (&self.app, approval) {
+            let _ = app.emit(
+                "chat-event",
+                serde_json::json!({"ConfirmResolved":{
+                    "session_id":approval.session_id, "confirm_id":self.confirm_id
+                }}),
+            );
+        }
     }
 }
 
@@ -378,7 +419,7 @@ impl ConfirmHook {
             agent_id: Some(ctx.agent_id.clone()),
             confirm_id: confirm_id.clone(),
             tool_name: tool_name.to_string(),
-            description,
+            description: description.clone(),
         };
         let (sender, receiver) = tokio::sync::oneshot::channel();
         {
@@ -395,9 +436,19 @@ impl ConfirmHook {
             map.insert(confirm_id.clone(), sender);
         }
         let _waiter_guard = ConfirmWaiterGuard {
+            app: ctx.app.clone(),
             awaiters: awaiters.clone(),
             confirm_id: confirm_id.clone(),
         };
+        PENDING.lock().unwrap_or_else(|e| e.into_inner()).insert(
+            confirm_id.clone(),
+            PendingApproval {
+                session_id: ctx.session_id.clone(),
+                confirm_id: confirm_id.clone(),
+                tool_name: tool_name.into(),
+                description,
+            },
+        );
         if let Err(error) = emit(event) {
             log::warn!(
                 "[ConfirmHook] Failed to emit confirmation request: {}",
@@ -409,7 +460,17 @@ impl ConfirmHook {
             ));
         }
 
-        match tokio::time::timeout(timeout, receiver).await {
+        let cancelled = async {
+            while !ctx.cancelled.load(std::sync::atomic::Ordering::Acquire) {
+                tokio::time::sleep(std::time::Duration::from_millis(75)).await;
+            }
+        };
+        let answer = tokio::select! {
+            biased;
+            _=cancelled=>return HookResult::Deny("[CANCELLED] Confirmation cancelled".into()),
+            result=tokio::time::timeout(timeout,receiver)=>result
+        };
+        match answer {
             Ok(Ok(allowed)) => {
                 if allowed {
                     HookResult::Continue
@@ -477,6 +538,22 @@ impl LifecycleHook for ConfirmHook {
             return HookResult::Continue;
         };
 
+        Self::ask(
+            tool_name,
+            description,
+            ctx,
+            std::time::Duration::from_secs(60),
+        )
+        .await
+    }
+}
+impl ConfirmHook {
+    async fn ask(
+        tool_name: &str,
+        description: String,
+        ctx: &HookContext,
+        timeout: std::time::Duration,
+    ) -> HookResult {
         // AppHandle required for confirm flow; fail closed when it is unavailable.
         let app = match ctx.app.as_ref() {
             Some(a) => a,
@@ -507,19 +584,95 @@ impl LifecycleHook for ConfirmHook {
             }
         };
 
-        Self::await_confirmation(
-            tool_name,
-            description,
-            ctx,
-            awaiters,
-            std::time::Duration::from_secs(60),
-            |event| app.emit("chat-event", event),
-        )
+        Self::await_confirmation(tool_name, description, ctx, awaiters, timeout, |event| {
+            app.emit("chat-event", event)
+        })
         .await
     }
 }
 
-// ── AutoDiagnoseHook ──
+// ── User-defined policy ──
+
+struct UserHooks(Rules);
+impl UserHooks {
+    fn notify(&self, name: &str, event: Event, ctx: &HookContext) {
+        let Some(app) = &ctx.app else { return };
+        for r in self
+            .0
+            .matching(name, event)
+            .filter(|r| r.action == Action::Notify)
+        {
+            let _ = app.emit(
+                "chat-event",
+                crate::chat::ChatEvent::AgentLog {
+                    session_id: ctx.session_id.clone(),
+                    agent_id: Some(ctx.agent_id.clone()),
+                    level: "info".into(),
+                    message: format!("[Hook · {name}] {}", r.message),
+                },
+            );
+        }
+    }
+}
+#[async_trait::async_trait]
+impl LifecycleHook for UserHooks {
+    fn name(&self) -> &str {
+        "UserHooks"
+    }
+    async fn pre_tool(
+        &self,
+        name: &str,
+        args: &serde_json::Value,
+        ctx: &HookContext,
+    ) -> HookResult {
+        if ctx.cancelled.load(std::sync::atomic::Ordering::Acquire) {
+            return HookResult::Deny("[CANCELLED]".into());
+        }
+        self.notify(name, Event::Before, ctx);
+        let Some(rule) = self.0.decision(name) else {
+            return ConfirmHook.pre_tool(name, args, ctx).await;
+        };
+        if rule.action == Action::Deny {
+            return HookResult::Deny(format!("[USER_DENIED] {}", rule.message));
+        }
+        let native = ConfirmHook::confirmation_reason(
+            name,
+            args,
+            ctx.sandbox.as_deref(),
+            ctx.project_path.as_deref(),
+        );
+        let seconds = if native.is_some() {
+            rule.timeout_seconds.min(60)
+        } else {
+            rule.timeout_seconds
+        };
+        let detail = native.unwrap_or_else(|| {
+            tool_path(name, args)
+                .map(|p| format!("{name} · {p}"))
+                .unwrap_or_else(|| ConfirmHook::build_description(name, args))
+        });
+        ConfirmHook::ask(
+            name,
+            format!("{}\n{detail}", rule.message),
+            ctx,
+            std::time::Duration::from_secs(seconds),
+        )
+        .await
+    }
+    async fn post_tool(
+        &self,
+        name: &str,
+        _args: &serde_json::Value,
+        result: &str,
+        ctx: &HookContext,
+    ) -> PostHookResult {
+        self.notify(name, Event::After, ctx);
+        if ErrorPatternHook::is_error_result(result) {
+            self.notify(name, Event::Error, ctx);
+        }
+        PostHookResult::default()
+    }
+}
 
 /// After file-modifying tools, auto-run compiler/linter diagnostics in parallel
 /// and inject results as a tool message so the LLM can self-fix errors.
@@ -1737,12 +1890,14 @@ pub fn build_default_hooks(
     file_snapshot_store: Option<crate::commands::chat::FileSnapshotStore>,
     config_dir: Option<std::path::PathBuf>,
     sandbox: Option<Arc<crate::sandbox::SandboxChecker>>,
+    rules: Rules,
 ) -> (HookManager, HookContext) {
     let mut manager = HookManager::new();
 
     // Pre-tool hooks
+    manager.rules = rules.clone();
+    manager.register(UserHooks(rules));
     manager.register(SnapshotHook);
-    manager.register(ConfirmHook);
 
     // Post-tool hooks (order matters: filter → guard → detect → rollback → audit → truncate → track)
     manager.register(SensitiveDataFilterHook);
@@ -1854,6 +2009,44 @@ mod tests {
             file_snapshots: Arc::new(std::sync::Mutex::new(HashMap::new())),
             file_snapshot_store: None,
         }
+    }
+
+    #[tokio::test]
+    async fn configured_denial_runs_before_any_parallel_file_read() {
+        let rules:Rules=serde_json::from_str(r#"[{"enabled":true,"tool":"read_file","event":"before","action":"deny","message":"private"}]"#).unwrap();
+        let mut manager = HookManager::new();
+        manager.rules = rules.clone();
+        manager.register(UserHooks(rules));
+        assert!(!manager.can_preexecute("read_file"));
+        assert!(manager.can_preexecute("search"));
+        let ctx = make_test_ctx();
+        assert!(matches!(
+            manager
+                .pre_tool_chain("read_file", &mut serde_json::json!({}), &ctx)
+                .await,
+            HookResult::Deny(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn cancelled_approval_drops_waiter_without_waiting_for_timeout() {
+        let ctx = make_test_ctx();
+        let waiters: crate::agent::ConfirmAwaiters = Default::default();
+        ctx.cancelled
+            .store(true, std::sync::atomic::Ordering::Release);
+        let response = ConfirmHook::await_confirmation(
+            "edit",
+            "test".into(),
+            &ctx,
+            waiters.clone(),
+            std::time::Duration::from_secs(60),
+            |_| Ok(()),
+        );
+        let result = tokio::time::timeout(std::time::Duration::from_secs(1), response)
+            .await
+            .unwrap();
+        assert!(matches!(result, HookResult::Deny(_)));
+        assert!(waiters.lock().unwrap().is_empty());
     }
 
     fn sandbox_with_permissions(
@@ -2009,6 +2202,7 @@ mod tests {
 
         {
             let _guard = ConfirmWaiterGuard {
+                app: None,
                 awaiters: awaiters.clone(),
                 confirm_id: "poisoned-confirm".into(),
             };

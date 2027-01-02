@@ -38,6 +38,18 @@ impl McpClient {
 
         let mut cmd = Command::new(&config.command);
         cmd.args(&config.args);
+        if let Some(root) = &config.project {
+            cmd.current_dir(root);
+            for var in [
+                "NEOCODER_API_KEY",
+                "NEOCODER_ENDPOINT_KEY",
+                "GITHUB_TOKEN",
+                "GH_TOKEN",
+                "GITLAB_TOKEN",
+            ] {
+                cmd.env_remove(var);
+            }
+        }
         cmd.stdin(std::process::Stdio::piped());
         cmd.stdout(std::process::Stdio::piped());
         cmd.stderr(std::process::Stdio::inherit());
@@ -101,11 +113,12 @@ impl McpClient {
                             "[MCP] Failed to parse response from '{}': {} (line: {})",
                             config_name_clone,
                             e,
-                            &trimmed[..trimmed.len().min(200)]
+                            trimmed.chars().take(200).collect::<String>()
                         );
                     }
                 }
             }
+            pending_clone.lock().await.clear();
             log::info!("[MCP] Server '{}' stdout closed", config_name_clone);
         });
 
@@ -165,13 +178,13 @@ impl McpClient {
             ));
         }
 
-        let tools: Vec<McpToolDef> = response
+        let raw = response
             .result
             .as_ref()
             .and_then(|r| r.get("tools"))
-            .and_then(|t| serde_json::from_value(t.clone()).ok())
-            .unwrap_or_default();
-
+            .ok_or("Missing MCP tool list")?;
+        let tools: Vec<McpToolDef> =
+            serde_json::from_value(raw.clone()).map_err(|_| "Invalid MCP tool list")?;
         log::info!(
             "[MCP] Server '{}' reports {} tools",
             self.config_name,
@@ -227,6 +240,13 @@ impl McpClient {
             })
             .unwrap_or_else(|| "[MCP] Tool returned empty response".to_string());
 
+        if response
+            .result
+            .as_ref()
+            .is_some_and(|r| r["isError"] == true)
+        {
+            return Err(content);
+        }
         Ok(content)
     }
 
@@ -332,168 +352,190 @@ impl McpClient {
 
 // ── MCP Registry ────────────────────────────────────────────────────────────
 
-/// Manages multiple MCP clients, discovers tools, and provides a unified registry.
+fn canonical(project: Option<&str>) -> Option<std::path::PathBuf> {
+    std::fs::canonicalize(project?).ok().filter(|p| p.is_dir())
+}
+struct Connection {
+    project: Option<std::path::PathBuf>,
+    client: Arc<McpClient>,
+    tools: HashMap<String, McpToolDef>,
+    generation: uuid::Uuid,
+}
+fn visible(owner: Option<&std::path::Path>, request: Option<&std::path::Path>) -> bool {
+    owner.is_none() || owner == request
+}
+
+/// The tool catalog and its connections change atomically. Never hold the
+/// registry lock while waiting for a server to start or answer a request.
+#[derive(Default)]
 pub struct McpRegistry {
-    clients: Mutex<HashMap<String, Arc<McpClient>>>,
-    /// All discovered tools: prefixed_name → (server_name, McpToolDef)
-    tools: Mutex<HashMap<String, (String, McpToolDef)>>,
+    servers: std::sync::Mutex<HashMap<String, Connection>>,
 }
-
-impl Default for McpRegistry {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl McpRegistry {
     pub fn new() -> Self {
-        Self {
-            clients: Mutex::new(HashMap::new()),
-            tools: Mutex::new(HashMap::new()),
-        }
+        Self::default()
     }
-
-    /// Connect to an MCP server, initialize, and discover its tools.
-    /// Returns the number of tools discovered.
-    pub async fn connect(&self, config: McpServerConfig) -> Result<usize, String> {
-        let server_name = config.name.clone();
-
+    fn entries(&self) -> std::sync::MutexGuard<'_, HashMap<String, Connection>> {
+        self.servers.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    pub async fn connect(&self, mut config: McpServerConfig) -> Result<usize, String> {
         if !config.enabled {
-            log::info!("[MCP] Server '{}' is disabled, skipping", server_name);
             return Ok(0);
         }
-
-        log::info!(
-            "[MCP] Connecting to MCP server '{}': {} {}",
-            server_name,
-            config.command,
-            config.args.join(" ")
-        );
-
+        let name = config.name.clone();
+        if name.trim().is_empty() || self.entries().contains_key(&name) {
+            return Err("MCP 服务名为空或已连接".into());
+        }
+        let project = canonical(config.project.as_deref());
+        if config.project.is_some() && project.is_none() {
+            return Err("MCP 项目目录不可用".into());
+        }
+        let plugin_name = name.strip_prefix("plugin-").is_some_and(|tail| {
+            let (digits, size) = tail
+                .rsplit_once('-')
+                .map(|(_, d)| (d, 8))
+                .unwrap_or((tail, 12));
+            digits.len() == size && digits.bytes().all(|d| d.is_ascii_hexdigit())
+        });
+        if plugin_name && project.is_none() {
+            return Err("插件 MCP 需要从项目插件面板重新授权".into());
+        }
+        if let Some(path) = &project {
+            config.project = Some(path.to_string_lossy().into_owned())
+        }
         let client = McpClient::spawn(config).await?;
         client.initialize().await?;
-
-        let tools = client.list_tools().await?;
-        let tool_count = tools.len();
-        let client = Arc::new(client);
-
-        // Store client
-        {
-            let mut clients = self.clients.lock().await;
-            clients.insert(server_name.clone(), client);
-        }
-
-        // Register tools with prefixed names to avoid collisions
-        {
-            let mut tool_map = self.tools.lock().await;
-            for tool in tools {
-                let prefixed_name = format!("mcp_{}__{}", server_name, tool.name);
-                log::info!(
-                    "[MCP] Registered tool: {} (server '{}')",
-                    prefixed_name,
-                    server_name
-                );
-                tool_map.insert(prefixed_name, (server_name.clone(), tool));
+        let mut tools = HashMap::new();
+        for t in client.list_tools().await? {
+            let key = format!("mcp_{name}__{}", t.name);
+            if t.name.is_empty() || !t.input_schema.is_object() || tools.insert(key, t).is_some() {
+                return Err("MCP 工具名称重复或参数定义无效".into());
             }
         }
-
-        Ok(tool_count)
+        let n = tools.len();
+        let mut servers = self.entries();
+        if servers.contains_key(&name)
+            || servers
+                .values()
+                .any(|s| s.tools.keys().any(|key| tools.contains_key(key)))
+        {
+            return Err("MCP 服务名称或工具名称冲突".into());
+        }
+        servers.insert(
+            name,
+            Connection {
+                project,
+                client: Arc::new(client),
+                tools,
+                generation: uuid::Uuid::new_v4(),
+            },
+        );
+        Ok(n)
     }
-
-    /// Call an MCP tool by its prefixed name.
-    pub async fn call_tool(
-        &self,
-        prefixed_name: &str,
-        arguments: serde_json::Value,
-    ) -> Result<String, String> {
-        let (server_name, tool_def) = {
-            let tools = self.tools.lock().await;
-            tools
-                .get(prefixed_name)
-                .cloned()
-                .ok_or_else(|| format!("MCP tool '{}' not found", prefixed_name))?
-        };
-
-        let client = {
-            let clients = self.clients.lock().await;
-            clients
-                .get(&server_name)
-                .cloned()
-                .ok_or_else(|| format!("MCP server '{}' not connected", server_name))?
-        };
-
-        client.call_tool(&tool_def.name, arguments).await
-    }
-
-    /// Get all discovered tool definitions as OpenAI-compatible tool JSONs.
-    pub async fn get_tool_schemas(&self) -> Vec<serde_json::Value> {
-        let tools = self.tools.lock().await;
-        tools
-            .iter()
-            .map(|(prefixed_name, (_, tool_def))| {
-                serde_json::json!({
-                    "type": "function",
-                    "function": {
-                        "name": prefixed_name,
-                        "description": tool_def.description,
-                        "parameters": tool_def.input_schema,
-                    }
-                })
+    pub fn catalog(&self, project: Option<&str>) -> Vec<(String, McpToolDef, uuid::Uuid)> {
+        let root = canonical(project);
+        self.entries()
+            .values()
+            .filter(|s| visible(s.project.as_deref(), root.as_deref()))
+            .flat_map(|s| {
+                s.tools
+                    .iter()
+                    .map(move |(k, t)| (k.clone(), t.clone(), s.generation))
             })
             .collect()
     }
-
-    /// Check if a server is currently connected.
-    pub async fn is_connected(&self, server_name: &str) -> bool {
-        let clients = self.clients.lock().await;
-        clients.contains_key(server_name)
+    pub async fn call_tool(
+        &self,
+        key: &str,
+        args: serde_json::Value,
+        project: Option<&str>,
+        generation: uuid::Uuid,
+    ) -> Result<String, String> {
+        let root = canonical(project);
+        let (client, tool) = self
+            .entries()
+            .values()
+            .find(|s| s.generation == generation && visible(s.project.as_deref(), root.as_deref()))
+            .and_then(|s| s.tools.get(key).map(|t| (s.client.clone(), t.name.clone())))
+            .ok_or("MCP 工具不可用，连接或项目已改变")?;
+        client.call_tool(&tool, args).await
     }
-
-    /// Get list of connected server names.
+    pub async fn is_connected(&self, name: &str) -> bool {
+        self.entries().contains_key(name)
+    }
     pub async fn list_connected_servers(&self) -> Vec<String> {
-        let clients = self.clients.lock().await;
-        clients.keys().cloned().collect()
+        self.entries().keys().cloned().collect()
+    }
+    pub async fn tool_count_for_server(&self, name: &str) -> usize {
+        self.entries().get(name).map_or(0, |s| s.tools.len())
+    }
+    pub async fn disconnect(&self, name: &str) -> Result<usize, String> {
+        let connection = self
+            .entries()
+            .remove(name)
+            .ok_or("MCP server not connected")?;
+        Ok(connection.tools.len())
+    }
+}
+#[cfg(test)]
+mod scope_tests {
+    use super::*;
+    #[test]
+    fn scoped_tools_require_same_project_and_parse_native_schema() {
+        let a = std::path::Path::new("a");
+        let b = std::path::Path::new("b");
+        assert!(visible(None, Some(b)));
+        assert!(visible(Some(a), Some(a)));
+        assert!(!visible(Some(a), None));
+        assert!(!visible(Some(a), Some(b)));
+        let t: McpToolDef =
+            serde_json::from_str(r#"{"name":"read","inputSchema":{"type":"object"}}"#).unwrap();
+        assert_eq!(t.input_schema["type"], "object");
     }
 
-    /// Get the number of tools registered by a specific server.
-    pub async fn tool_count_for_server(&self, server_name: &str) -> usize {
-        let tools = self.tools.lock().await;
-        tools
-            .iter()
-            .filter(|(_, (srv, _))| srv == server_name)
-            .count()
-    }
-
-    /// Disconnect from a server: remove its client (process killed on drop)
-    /// and remove all its tools. Returns the number of tools removed.
-    pub async fn disconnect(&self, server_name: &str) -> Result<usize, String> {
-        // Remove client first (Arc drop will kill child process via kill_on_drop)
-        {
-            let mut clients = self.clients.lock().await;
-            if clients.remove(server_name).is_none() {
-                return Err(format!("MCP server '{}' not connected", server_name));
-            }
-        }
-
-        // Remove all tools belonging to this server
-        let removed = {
-            let mut tools = self.tools.lock().await;
-            let to_remove: Vec<String> = tools
-                .iter()
-                .filter(|(_, (srv, _))| srv == server_name)
-                .map(|(name, _)| name.clone())
-                .collect();
-            for key in &to_remove {
-                tools.remove(key);
-            }
-            to_remove.len()
+    #[tokio::test]
+    async fn stdio_plugin_is_scoped_and_old_handle_is_revoked() {
+        let project = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let here = project.path().to_str();
+        let there = other.path().to_str();
+        let script = r#"
+            require("node:readline").createInterface({input:process.stdin}).on("line",line=>{
+                const req=JSON.parse(line);
+                if(req.id===undefined)return;
+                let result={};
+                if(req.method==="tools/list")result={tools:[{name:"echo",inputSchema:{type:"object"}}]};
+                if(req.method==="tools/call")result={content:[{type:"text",text:req.params.arguments.msg}]};
+                console.log(JSON.stringify({jsonrpc:"2.0",id:req.id,result}));
+            });
+        "#;
+        let cfg = McpServerConfig {
+            name: "plugin-aabbcc001122".into(),
+            project: here.map(String::from),
+            command: "node".into(),
+            args: vec!["-e".into(), script.into()],
+            env: vec![],
+            enabled: true,
         };
-
-        log::info!(
-            "[MCP] Disconnected from '{}', removed {} tools",
-            server_name,
-            removed
+        let reg = McpRegistry::new();
+        assert_eq!(reg.connect(cfg.clone()).await.unwrap(), 1);
+        let (key, _, generation) = reg.catalog(here).pop().unwrap();
+        assert!(reg.catalog(there).is_empty());
+        assert!(reg.catalog(None).is_empty());
+        let args = serde_json::json!({"msg":"hello"});
+        assert!(
+            reg.call_tool(&key, args.clone(), there, generation)
+                .await
+                .is_err()
         );
-        Ok(removed)
+        assert_eq!(
+            reg.call_tool(&key, args.clone(), here, generation)
+                .await
+                .unwrap(),
+            "hello"
+        );
+        reg.disconnect(&cfg.name).await.unwrap();
+        reg.connect(cfg).await.unwrap();
+        assert!(reg.call_tool(&key, args, here, generation).await.is_err());
     }
 }

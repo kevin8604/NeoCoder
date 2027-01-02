@@ -114,6 +114,8 @@ pub(super) fn check(remote: &Remote, write: bool, action: &str) -> Result<(), St
         if !allowed {
             return Err("当前账号仅允许读取，已阻止写入".into());
         }
+    } else {
+        v.record(&remote.host, action);
     }
     Ok(())
 }

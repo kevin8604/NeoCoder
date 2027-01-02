@@ -8,10 +8,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use tauri::{Emitter, Manager};
+use tauri::Manager;
 use tokio::sync::Mutex;
 
-use crate::agent::AgentInstance;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Unique task identifier.
 pub type TaskId = String;
@@ -99,6 +99,12 @@ pub struct CloudTask {
     /// Agent definition id used for execution (resume re-runs with the same agent)
     #[serde(default)]
     pub agent_id: Option<String>,
+    #[serde(default)]
+    pub project: Option<String>,
+    #[serde(default)]
+    pub worktree: Option<crate::commands::worktree::TaskTree>,
+    #[serde(skip)]
+    pub cancellation: Arc<AtomicBool>,
 }
 
 /// Shared state for cloud task management.
@@ -163,14 +169,21 @@ impl CloudTaskManager {
         };
         let tasks = self.tasks.lock().await;
         let snapshot: Vec<CloudTask> = tasks.values().cloned().collect();
-        drop(tasks);
-        match serde_json::to_string_pretty(&snapshot) {
-            Ok(json) => {
-                if let Err(e) = tokio::fs::write(&path, json).await {
-                    log::warn!("[CloudTask] Failed to persist tasks: {}", e);
-                }
-            }
-            Err(e) => log::warn!("[CloudTask] Failed to serialize tasks: {}", e),
+        // Serialize and replace under the same lock so an older snapshot
+        // cannot overwrite a newer cancellation or completion.
+        let save = || -> std::io::Result<()> {
+            use std::io::Write;
+            let parent = path.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
+            std::fs::create_dir_all(parent)?;
+            let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+            serde_json::to_writer(&mut tmp, &snapshot)?;
+            tmp.flush()?;
+            tmp.as_file().sync_all()?;
+            tmp.persist(&path)?;
+            Ok(())
+        };
+        if let Err(e) = save() {
+            log::warn!("[CloudTask] Failed to persist tasks: {e}");
         }
     }
 
@@ -184,37 +197,100 @@ impl CloudTaskManager {
         id
     }
 
-    /// Update task status.
-    pub async fn update_status(&self, id: &str, status: CloudTaskStatus) {
+    pub async fn claim(&self, id: &str, resume: bool) -> Result<CloudTask, String> {
+        self.claim_in(id, resume, None).await
+    }
+
+    pub async fn claim_in(
+        &self,
+        id: &str,
+        resume: bool,
+        legacy_project: Option<String>,
+    ) -> Result<CloudTask, String> {
         let mut tasks = self.tasks.lock().await;
-        if let Some(task) = tasks.get_mut(id) {
-            task.status = status;
+        let task = tasks.get_mut(id).ok_or("任务不存在")?;
+        let ready = if resume {
+            matches!(
+                task.status,
+                CloudTaskStatus::Interrupted | CloudTaskStatus::Failed(_)
+            )
+        } else {
+            task.status == CloudTaskStatus::Pending
+        };
+        if !ready {
+            return Err(format!("当前状态无法启动任务 {}", task.status.label()));
         }
+        if let Some(root) = legacy_project {
+            if !resume || task.project.is_some() || task.worktree.is_some() {
+                return Err("已有项目关联，不能重新指定项目".into());
+            }
+            let path = std::fs::canonicalize(&root).map_err(|_| "选择的项目不可用")?;
+            if !path.is_dir() {
+                return Err("请选择项目目录".into());
+            }
+            if let Some(config) = &task.pr_config
+                && std::fs::canonicalize(&config.repo_path).ok().as_ref() != Some(&path)
+            {
+                return Err("项目与原 PR 仓库不一致".into());
+            }
+            task.project = Some(root);
+        }
+        if task.project.is_none() {
+            return Err("请先确认旧任务所属的项目".into());
+        }
+        task.cancellation = Default::default();
+        task.status = CloudTaskStatus::Running;
+        task.completed_at = None;
+        task.result = None;
+        let claimed = task.clone();
         drop(tasks);
+        self.persist().await;
+        Ok(claimed)
+    }
+
+    pub async fn bind(&self, id: &str, tree: crate::commands::worktree::TaskTree) {
+        if let Some(task) = self.tasks.lock().await.get_mut(id) {
+            task.worktree = Some(tree);
+        }
         self.persist().await;
     }
 
-    /// Mark task as completed with result.
-    pub async fn complete(&self, id: &str, result: String) {
+    pub async fn cancel(&self, id: &str) -> Result<(), String> {
         let mut tasks = self.tasks.lock().await;
-        if let Some(task) = tasks.get_mut(id) {
-            task.status = CloudTaskStatus::Completed;
-            task.result = Some(result);
-            task.completed_at = Some(chrono::Utc::now().timestamp());
+        let task = tasks.get_mut(id).ok_or("任务不存在")?;
+        if !matches!(
+            task.status,
+            CloudTaskStatus::Pending | CloudTaskStatus::Running
+        ) {
+            return Err("任务已结束".into());
         }
+        task.cancellation.store(true, Ordering::SeqCst);
+        task.status = CloudTaskStatus::Cancelled;
+        task.completed_at = Some(chrono::Utc::now().timestamp());
         drop(tasks);
         self.persist().await;
+        Ok(())
     }
 
-    /// Mark task as failed with error message.
-    pub async fn fail(&self, id: &str, error: String) {
+    pub async fn finish(&self, id: &str, result: &Result<String, String>) -> bool {
         let mut tasks = self.tasks.lock().await;
-        if let Some(task) = tasks.get_mut(id) {
-            task.status = CloudTaskStatus::Failed(error);
-            task.completed_at = Some(chrono::Utc::now().timestamp());
+        let Some(task) = tasks.get_mut(id) else {
+            return false;
+        };
+        if task.status != CloudTaskStatus::Running {
+            return false;
         }
+        match result {
+            Ok(text) => {
+                task.status = CloudTaskStatus::Completed;
+                task.result = Some(text.clone());
+            }
+            Err(e) => task.status = CloudTaskStatus::Failed(e.clone()),
+        }
+        task.completed_at = Some(chrono::Utc::now().timestamp());
         drop(tasks);
         self.persist().await;
+        true
     }
 
     /// Set PR URL on a completed task.
@@ -266,165 +342,50 @@ pub fn spawn_background_sub_agent(
         .map(|s| s.inner().clone())
         .ok_or_else(|| "Error: CloudTaskManager not available".to_string())?;
 
-    // Resolve chat memory for context injection + result persistence
-    let memory_arc = app
-        .try_state::<crate::commands::chat::ChatState>()
-        .map(|s| s.memory.clone())
-        .ok_or_else(|| "Error: ChatState not available".to_string())?;
-
-    // Read LLM settings (non-blocking pattern)
-    let (provider, api_key, chat_model) = app
-        .try_state::<Arc<tokio::sync::RwLock<crate::config::AppSettings>>>()
-        .map(|s| {
-            let guard = tokio::task::block_in_place(|| s.blocking_read());
-            (
-                guard.llm_provider.clone(),
-                guard.api_key.clone(),
-                guard.chat_model.clone(),
-            )
-        })
-        .unwrap_or_else(|| {
-            (
-                crate::config::LlmProvider::OpenAI,
-                String::new(),
-                String::new(),
-            )
-        });
-
-    let task_id = format!(
-        "bg-{}",
-        uuid::Uuid::new_v4()
-            .to_string()
-            .split('-')
-            .next()
-            .unwrap_or("task")
-    );
-    let app_clone = app.clone();
-    let task_manager_clone = task_manager.clone();
-    let task_id_clone = task_id.clone();
-    let session_id_clone = session_id.clone();
-
-    // NOTE: the function body itself does no `.await` — everything (register,
-    // memory context extraction, agent run, persistence) happens inside the
-    // spawned task, so this function's future stays `Send` and can be awaited
-    // from the agent main loop (which runs inside another `tokio::spawn`).
+    let project = project_path.ok_or("后台任务需要 Git 项目")?;
+    let id = format!("bg-{}", uuid::Uuid::new_v4());
+    let record = CloudTask {
+        id: id.clone(),
+        session_id,
+        status: CloudTaskStatus::Pending,
+        message: task,
+        created_at: chrono::Utc::now().timestamp(),
+        completed_at: None,
+        result: None,
+        pr_config: None,
+        pr_url: None,
+        agent_id: Some(agent_id),
+        project: Some(project),
+        worktree: None,
+        cancellation: Default::default(),
+    };
     tokio::spawn(async move {
-        let task_record = CloudTask {
-            id: task_id_clone.clone(),
-            session_id: session_id_clone.clone(),
-            status: CloudTaskStatus::Pending,
-            message: format!("[background sub-agent: {}] {}", agent_id, task),
-            created_at: chrono::Utc::now().timestamp(),
-            completed_at: None,
-            result: None,
-            pr_config: None,
-            pr_url: None,
-            agent_id: Some(agent_id.clone()),
-        };
-        task_manager_clone.register(task_record).await;
-        task_manager_clone
-            .update_status(&task_id_clone, CloudTaskStatus::Running)
-            .await;
-
-        // Extract memory context inside the task (State lifetime issue)
-        let memory_context = {
-            let mem = memory_arc.read().await;
-            mem.memory_manager().inject_memory_context()
-        };
-
-        // Resolve agent definition (optional)
-        let agent_def = app_clone
-            .try_state::<crate::agent::definition::AgentRegistry>()
-            .and_then(|registry| crate::agent::definition::find_agent(registry.inner(), &agent_id));
-
-        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let agent_instance = AgentInstance::new(
-            app_clone.clone(),
-            session_id_clone.clone(),
-            vec![crate::llm::ChatMessage::text("user", &task)],
-            provider,
-            api_key,
-            None, // base_url
-            chat_model,
-            project_path,
-            None, // custom_instructions
-            cancelled.clone(),
-            agent_def.as_ref(),
-            Some(memory_context),
-        );
-
-        let agent = Arc::new(tokio::sync::Mutex::new(agent_instance));
-        let result = {
-            let mut agent = agent.lock().await;
-            agent.run().await
-        };
-
-        match result {
-            Ok(final_text) => {
-                task_manager_clone
-                    .complete(&task_id_clone, final_text.clone())
-                    .await;
-                let _ = app_clone.emit(
-                    "cloud-agent-event",
-                    serde_json::json!({
-                        "type": "completed",
-                        "task_id": task_id_clone,
-                        "source": "background_sub_agent",
-                        "result": final_text,
-                    }),
-                );
-            }
-            Err(e) => {
-                task_manager_clone.fail(&task_id_clone, e.clone()).await;
-                let _ = app_clone.emit(
-                    "cloud-agent-event",
-                    serde_json::json!({
-                        "type": "failed",
-                        "task_id": task_id_clone,
-                        "source": "background_sub_agent",
-                        "error": e,
-                    }),
-                );
-            }
-        }
-
-        // Persist result to conversation memory
-        {
-            let mem = memory_arc.write().await;
-            let status = task_manager_clone.get(&task_id_clone).await;
-            if let Some(task_record) = status
-                && let Some(ref result_text) = task_record.result
-            {
-                mem.add_message(
-                    &session_id_clone,
-                    crate::chat::ChatMessage {
-                        role: crate::chat::Role::Assistant,
-                        content: format!(
-                            "[Background Agent Result: {}]\n\n{}",
-                            agent_id, result_text
-                        ),
-                        images: None,
-                        tool_calls: None,
-                    },
-                );
-            }
+        let task_id = task_manager.register(record).await;
+        if let Ok(task) = task_manager.claim(&task_id, false).await {
+            crate::commands::cloud::spawn_task_execution(app, task_manager, task);
         }
     });
-
-    Ok(task_id)
+    Ok(id)
 }
 
 /// Attempt to create a GitHub PR from agent changes.
 ///
 /// Steps:
 /// 1. cd to repo_path
-/// 2. Create and switch to branch_name
+/// 2. Validate the remote branch name
 /// 3. git add -A && git commit -m "message"
 /// 4. git push to remote/branch
 /// 5. Use `gh pr create` to create the PR
 ///
 /// Returns the PR URL on success.
-pub async fn create_github_pr(config: &PrConfig) -> Result<String, String> {
+pub async fn create_github_pr(config: &PrConfig, cancelled: &AtomicBool) -> Result<String, String> {
+    let check = || {
+        if cancelled.load(Ordering::Acquire) {
+            Err("任务已取消".to_owned())
+        } else {
+            Ok(())
+        }
+    };
     use tokio::process::Command;
 
     let repo = &config.repo_path;
@@ -432,40 +393,44 @@ pub async fn create_github_pr(config: &PrConfig) -> Result<String, String> {
     let remote = &config.remote;
     let base = &config.base_branch;
 
-    // 1. Create and switch to branch
-    let output = Command::new("git")
-        .args(["-C", repo, "checkout", "-b", branch])
-        .output()
-        .await
-        .map_err(|e| format!("git checkout failed: {}", e))?;
-
-    if !output.status.success() {
-        // Try switching if branch exists
-        let _ = Command::new("git")
-            .args(["-C", repo, "checkout", branch])
+    // Keep HEAD on the managed worktree branch; publish it under the
+    // explicitly requested remote name without switching local branches.
+    if [branch, remote, base].iter().any(|s| {
+        s.is_empty()
+            || s.starts_with('-')
+            || !s
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_./-".contains(&b))
+    }) {
+        return Err("无效的分支或远端名称".into());
+    }
+    for args in [
+        vec!["add", "-A"],
+        vec!["commit", "-m", &config.commit_message],
+    ] {
+        check()?;
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(args)
             .output()
-            .await;
+            .await
+            .map_err(|e| e.to_string())?;
+        if !status.status.success() {
+            return Err(String::from_utf8_lossy(&status.stderr).into_owned());
+        }
     }
 
-    // 2. Stage and commit
-    let _ = Command::new("git")
-        .args(["-C", repo, "add", "-A"])
-        .output()
-        .await
-        .map_err(|e| format!("git add failed: {}", e))?;
-
-    let _output = Command::new("git")
-        .args(["-C", repo, "commit", "-m", &config.commit_message])
-        .output()
-        .await
-        .map_err(|e| format!("git commit failed: {}", e))?;
-
-    // If nothing to commit, that's fine
-    let _ = _output;
-
     // 3. Push
+    check()?;
     let output = Command::new("git")
-        .args(["-C", repo, "push", "-u", remote, branch])
+        .args([
+            "-C",
+            repo,
+            "push",
+            remote,
+            &format!("HEAD:refs/heads/{branch}"),
+        ])
         .output()
         .await
         .map_err(|e| format!("git push failed: {}", e))?;
@@ -483,10 +448,12 @@ pub async fn create_github_pr(config: &PrConfig) -> Result<String, String> {
         config.pr_description.clone()
     };
 
+    check()?;
     let output = Command::new("gh")
+        .current_dir(repo)
         .args([
-            "pr", "create", "--repo", repo, "--head", branch, "--base", base, "--title", pr_title,
-            "--body", &pr_body,
+            "pr", "create", "--head", branch, "--base", base, "--title", pr_title, "--body",
+            &pr_body,
         ])
         .output()
         .await
@@ -519,6 +486,9 @@ mod tests {
             pr_config: None,
             pr_url: None,
             agent_id: None,
+            project: Some("repo".into()),
+            worktree: None,
+            cancellation: Default::default(),
         }
     }
 
@@ -566,8 +536,8 @@ mod tests {
         manager
             .register(sample_task("t1", CloudTaskStatus::Pending))
             .await;
-        manager.update_status("t1", CloudTaskStatus::Running).await;
-        manager.complete("t1", "done".to_string()).await;
+        manager.claim("t1", false).await.unwrap();
+        assert!(manager.finish("t1", &Ok("done".into())).await);
 
         let reloaded = CloudTaskManager::with_storage(path.clone());
         let task = reloaded.get("t1").await.unwrap();
@@ -584,8 +554,54 @@ mod tests {
         manager
             .register(sample_task("t1", CloudTaskStatus::Pending))
             .await;
-        manager.update_status("t1", CloudTaskStatus::Running).await;
+        manager.claim("t1", false).await.unwrap();
         assert_eq!(manager.list().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn cancellation_wins_and_only_one_resume_can_start() {
+        let manager = CloudTaskManager::new();
+        manager
+            .register(sample_task("job", CloudTaskStatus::Interrupted))
+            .await;
+        let (a, b) = tokio::join!(manager.claim("job", true), manager.claim("job", true));
+        assert_ne!(a.is_ok(), b.is_ok());
+        let worker = a.or(b).unwrap();
+        manager.cancel("job").await.unwrap();
+        assert!(worker.cancellation.load(Ordering::Acquire));
+        assert!(!manager.finish("job", &Ok("late".into())).await);
+        assert!(!manager.finish("job", &Err("late".into())).await);
+        let saved = manager.get("job").await.unwrap();
+        assert!(saved.result.is_none());
+        assert_eq!(saved.status, CloudTaskStatus::Cancelled);
+        assert!(manager.claim("job", true).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn old_task_requires_explicit_project_binding_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_string_lossy().into_owned();
+        let manager = CloudTaskManager::new();
+        let mut old = sample_task("old", CloudTaskStatus::Interrupted);
+        old.project = None;
+        manager.register(old).await;
+        assert!(manager.claim("old", true).await.is_err());
+        let task = manager
+            .claim_in("old", true, Some(root.clone()))
+            .await
+            .unwrap();
+        assert_eq!(task.project.as_ref(), Some(&root));
+        assert!(manager.finish("old", &Err("test".into())).await);
+        assert!(
+            manager
+                .claim_in("old", true, Some("different".into()))
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            manager.claim("old", true).await.unwrap().project,
+            Some(root)
+        );
     }
 
     #[test]

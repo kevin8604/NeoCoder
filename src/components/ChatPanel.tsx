@@ -202,6 +202,7 @@ interface ToolCallPayload {
     prompt_chars: number;
     prompt_sections: Array<{ title: string; chars: number }>;
   };
+  ConfirmResolved?: {session_id:string;confirm_id:string};
   ConfirmRequest?: {
     session_id: string;
     confirm_id: string;
@@ -1047,6 +1048,7 @@ export default function ChatPanel(studio: ThreadProps) {
     function insertPreview(event: Event) {
       const detail = (event as CustomEvent<{session:string;draft:string}>).detail;
       if (detail?.session !== sessionId || !detail.draft) return;
+      event.preventDefault();
       setInput(old => old ? old + "\n\n" + detail.draft : detail.draft);
     }
     window.addEventListener("neocoder-preview-draft", insertPreview);
@@ -1323,6 +1325,11 @@ export default function ChatPanel(studio: ThreadProps) {
         }
 
         // ── ConfirmRequest 事件（危险操作确认） ──
+        if (payload?.ConfirmResolved) {
+          const id=payload.ConfirmResolved.confirm_id;
+          setConfirmDialog(previous=>previous?.confirm_id===id?null:previous);
+          return;
+        }
         if (payload?.ConfirmRequest) {
           setConfirmDialog(payload.ConfirmRequest);
           return;

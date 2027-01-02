@@ -64,6 +64,8 @@ pub struct McpServerConfig {
     /// Whether this server is enabled
     #[serde(default = "default_true")]
     pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -74,8 +76,9 @@ fn default_true() -> bool {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct McpToolDef {
     pub name: String,
-    pub description: String,
     #[serde(default)]
+    pub description: String,
+    #[serde(default, alias = "inputSchema")]
     pub input_schema: serde_json::Value,
 }
 

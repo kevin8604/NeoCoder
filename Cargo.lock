@@ -2547,10 +2547,14 @@ name = "neocoder-headless"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "directories",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
+ "sha2",
+ "tempfile",
  "tokio",
+ "uuid",
 ]
 
 [[package]]

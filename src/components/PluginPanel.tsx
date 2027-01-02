@@ -41,9 +41,9 @@ export default function PluginPanel({project}:{project:string}){
       await invoke("disconnect_mcp_server",{serverName:p.server});
       save(m.id,{...p,server:undefined});
     }else if(m.mcp && p.signer && p.enabled && p.grants.includes("mcp")){
-      if(!confirm("将以本机权限启动以下 MCP 程序并保存到全局 MCP 配置，其他项目也可以使用。请仅运行可信程序。\n"+JSON.stringify(m.mcp,null,2)))return;
-      const name="plugin-"+m.id+"-"+crypto.randomUUID().slice(0,8);
-      await invoke("connect_mcp_server",{config:{...m.mcp,name,env:[],enabled:true}});
+      if(!confirm("将以本机权限启动以下 MCP 程序，重启应用时自动连接。工具仅供此项目使用，独立工作树需另行授权。请仅运行可信程序。\n"+JSON.stringify(m.mcp,null,2)))return;
+      const name="plugin-"+crypto.randomUUID().slice(0,12);
+      await invoke("connect_mcp_server",{config:{...m.mcp,name,project,env:[],enabled:true}});
       try{save(m.id,{...p,server:name});}
       catch(e){await invoke("disconnect_mcp_server",{serverName:name});throw e;}
     }

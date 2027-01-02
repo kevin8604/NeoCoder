@@ -4,7 +4,7 @@ mod forge;
 mod operations;
 use super::*;
 use reqwest::{Client, Url};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::time::Duration;
 use tokio::time::timeout;
 
@@ -132,6 +132,9 @@ pub async fn task_remotes(
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Action {
+    Issue {
+        number: String,
+    },
     Push,
     Runs {
         sha: String,
@@ -236,6 +239,38 @@ async fn push(path: &Path, name: &str, branch: &str, sha: &str) -> Result<(), St
     } else {
         Err("推送失败，请检查 Git 凭据、网络、分支保护和远端写入权限。".into())
     }
+}
+
+fn validate_issue(provider: Provider, number: &str) -> Result<(), String> {
+    let valid = match provider {
+        Provider::Gitee => number.bytes().all(|b| b.is_ascii_alphanumeric()),
+        _ => !number.starts_with('0') && number.bytes().all(|b| b.is_ascii_digit()),
+    };
+    if !valid || number.is_empty() || number.len() > 20 {
+        return Err("请输入有效的 Issue 编号".into());
+    }
+    Ok(())
+}
+
+fn issue_summary(provider: Provider, number: &str, issue: &Value) -> Result<Value, String> {
+    let (id, body) = match provider {
+        Provider::Gitlab => ("iid", "description"),
+        _ => ("number", "body"),
+    };
+    let actual = issue[id]
+        .as_str()
+        .map(str::to_owned)
+        .or_else(|| issue[id].as_u64().map(|n| n.to_string()));
+    if actual.as_deref() != Some(number) || !issue["pull_request"].is_null() {
+        return Err("返回内容不是指定的 Issue".into());
+    }
+    let title = issue["title"].as_str().ok_or("缺少 Issue 标题")?;
+    let clip = |text: &str, limit| text.chars().take(limit).collect::<String>();
+    Ok(json!({
+        "number": number, "title": clip(title, 300),
+        "state": clip(issue["state"].as_str().unwrap_or_default(), 32),
+        "body": clip(issue[body].as_str().unwrap_or_default(), 6000)
+    }))
 }
 
 struct ForgeApi {
@@ -560,6 +595,7 @@ pub async fn task_remote_action(
             Action::Review { .. } => "审查",
             Action::Retry { .. } => "重跑 CI",
             Action::Log { .. } => "读取日志",
+            Action::Issue { .. } => "读取 Issue",
             _ => "读取仓库",
         },
     )?;
@@ -577,6 +613,11 @@ pub async fn task_remote_action(
                 return Err("当前提交已变化，请先刷新本地变更".into());
             }
             Ok(api.checks(sha).await)
+        }
+        Action::Issue { number } => {
+            validate_issue(api.provider, &number)?;
+            let issue = api.get(&format!("/issues/{number}")).await?;
+            issue_summary(api.provider, &number, &issue)
         }
         Action::Overview => api.overview(branch, &slug).await,
         Action::Create {
@@ -603,6 +644,31 @@ pub async fn task_remote_action(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn issue_connector_only_returns_selected_fields_and_checks_identity() {
+        for (provider, number, issue) in [
+            (Provider::Github, "3", json!({"number":3,"body":"text"})),
+            (Provider::Gitlab, "3", json!({"iid":3,"description":"text"})),
+            (
+                Provider::Gitee,
+                "IA1",
+                json!({"number":"IA1","body":"text"}),
+            ),
+        ] {
+            let mut data = issue;
+            data["title"] = json!("title");
+            data["private"] = json!("hidden");
+            assert!(validate_issue(provider, number).is_ok());
+            assert!(validate_issue(provider, "../1").is_err());
+            let result = issue_summary(provider, number, &data).unwrap();
+            assert_eq!(result["body"], "text");
+            assert!(result.get("private").is_none());
+            assert!(issue_summary(provider, "9", &data).is_err());
+            data["pull_request"] = json!({});
+            assert!(issue_summary(provider, number, &data).is_err());
+        }
+    }
+
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 

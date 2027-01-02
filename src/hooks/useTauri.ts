@@ -27,6 +27,8 @@ export interface AppSettings {
   llm_provider: string;
   completion_model: string;
   chat_model: string;
+  openai_chat_base_url?: string;
+  local_model?: {base_url:string};
   embedding_model: string;
   api_key: string;
   completion_enabled: boolean;
@@ -541,6 +543,7 @@ export async function deleteSkill(trigger: string): Promise<boolean> {
 }
 
 export interface McpServerStatus {
+  project?:string;
   name: string;
   command: string;
   args: string[];
@@ -612,6 +615,12 @@ export interface CloudTask {
   id: string;
   session_id: string;
   status: CloudTaskStatus;
+  error?: string;
+  project?: string;
+  worktree?: {session_id:string; path:string; project:string; branch:string};
+  approvals?: {confirm_id:string;tool_name:string;description:string}[];
+  released?:boolean;
+  pr_config?:{repo_path:string;branch_name:string;remote:string}|null;
   message: string;
   created_at: number;
   completed_at: number | null;
@@ -619,44 +628,54 @@ export interface CloudTask {
   pr_url: string | null;
 }
 
+type WireTask = Omit<CloudTask,"status"> & {status:CloudTaskStatus | {failed:string}};
+function cloudTask(task:WireTask):CloudTask {
+  return typeof task.status==="string" ? {...task,status:task.status} :
+    {...task,status:"failed",error:task.status.failed};
+}
 export async function startCloudAgent(
   message: string,
   sessionId: string,
   agentId?: string,
+  project?: string,
 ): Promise<string | null> {
   if (!isTauri()) return null;
   const { invoke } = await import("@tauri-apps/api/core");
   return tryInvoke(() => invoke<string>("start_cloud_agent", {
-    message,
-    session_id: sessionId,
-    agent_id: agentId || null,
-    pr_config: null,
+    params:{message, session_id:sessionId, agent_id:agentId || null, project_path:project, pr_config:null},
   }));
 }
 
 export async function getCloudTask(taskId: string): Promise<CloudTask | null> {
   if (!isTauri()) return null;
   const { invoke } = await import("@tauri-apps/api/core");
-  return tryInvoke(() => invoke<CloudTask>("get_cloud_task", { taskId }));
+  const task=await tryInvoke(() => invoke<WireTask | null>("get_cloud_task", { taskId }));
+  return task ? cloudTask(task) : null;
 }
 
 export async function listCloudTasks(): Promise<CloudTask[]> {
   if (!isTauri()) return [];
   const { invoke } = await import("@tauri-apps/api/core");
-  const result = await tryInvoke(() => invoke<CloudTask[]>("list_cloud_tasks"));
-  return result ?? [];
+  const result = await tryInvoke(() => invoke<WireTask[]>("list_cloud_tasks"));
+  return result?.map(cloudTask) ?? [];
 }
 
 export async function cancelCloudTask(taskId: string): Promise<boolean> {
   if (!isTauri()) return false;
   const { invoke } = await import("@tauri-apps/api/core");
-  return (await tryInvoke(() => invoke<void>("cancel_cloud_task", { taskId }))) !== null;
+  return await tryInvoke(async () => {
+    await invoke<void>("cancel_cloud_task", { taskId });
+    return true;
+  }) ?? false;
 }
 
-export async function resumeCloudTask(taskId: string): Promise<boolean> {
+export async function resumeCloudTask(taskId: string,legacyProject?:string): Promise<boolean> {
   if (!isTauri()) return false;
   const { invoke } = await import("@tauri-apps/api/core");
-  return (await tryInvoke(() => invoke<void>("resume_cloud_task", { taskId }))) !== null;
+  return await tryInvoke(async () => {
+    await invoke<void>("resume_cloud_task", { taskId, legacyProject });
+    return true;
+  }) ?? false;
 }
 
 // ── Checkpoints (agent iteration snapshots + diff) ──

@@ -409,3 +409,65 @@
 .execution-report time { opacity: .65; white-space: nowrap; }
 .execution-report .warn { color: var(--warning, #c47e28); }
 .conversation .autonomy-panel { box-sizing: border-box; width: min(800px, 94%); margin-inline: auto; }
+
+/* Model tool rules and background task controls */
+.cloud-compose, .tool-hook-editor {
+  padding: 12px;
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.6;
+}
+.cloud-compose { border-bottom: 1px solid var(--border); }
+.cloud-compose textarea, .tool-hook-editor textarea {
+  display: block;
+  resize: vertical;
+  width: 100%;
+  box-sizing: border-box;
+  min-height: 64px;
+  max-height: 200px;
+  margin: 8px 0;
+  font: inherit;
+}
+.cloud-compose > button, .cloud-task-card .audit-row button, .cloud-approval button,
+.tool-hook-editor :is(select, button, input[type=number]) {
+  padding: 6px 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  color: var(--text-primary);
+  background: var(--bg-primary);
+  font: inherit;
+}
+.cloud-compose > button, .cloud-approval button:last-child {
+  background: var(--accent);
+  color: var(--bg-primary);
+  font-weight: 600;
+}
+.cloud-compose > button { width: 100%; }
+:is(.cloud-agent-panel, .tool-hook-editor) button:disabled { opacity: .55; cursor: not-allowed; }
+:is(.cloud-agent-panel, .tool-hook-editor) button:not(:disabled):hover { border-color: var(--accent); cursor: pointer; }
+.cloud-agent-panel .cloud-task-card { overflow-wrap: anywhere; }
+.cloud-approval { padding: 10px; border: 1px solid var(--warning); border-radius: 8px; }
+.cloud-approval button { margin-right: 6px; }
+.cloud-approval pre, .cloud-agent-panel .cloud-task-result pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  overflow: auto;
+  max-height: 320px;
+  margin: 8px 0;
+}
+.tool-hook-editor { margin: 8px 0; border: 1px solid var(--border); border-radius: 8px; }
+.tool-hook-editor summary { cursor: pointer; color: var(--text-primary); }
+.tool-hook-editor fieldset.rule { border: 0; min-width: 0; margin: 8px 0; }
+.tool-hook-editor .settings-input { margin-bottom: 6px; }
+.tool-hook-editor input[type=number] { max-width: 72px; }
+
+.project-rules {margin:12px 0; overflow-wrap:anywhere}
+.project-rules summary {cursor:pointer;font-weight:600}
+.project-rules pre,.live-eval pre {max-height:240px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere}
+.project-rules section {padding:8px 0}
+.project-rules button,.project-rules input {margin:4px 6px 4px 0}
+
+.live-eval input:not([type=number]) {width:220px;max-width:100%}
+.issue-connector {padding:8px 0;line-height:1.6}
+.issue-connector summary {cursor:pointer}
+.issue-connector textarea {width:100%;box-sizing:border-box;resize:vertical}

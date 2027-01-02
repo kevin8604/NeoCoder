@@ -143,6 +143,29 @@ async fn verify(tree: &TaskTree) -> Result<PathBuf, String> {
     Ok(root)
 }
 
+pub(crate) async fn cloud_tree(
+    app: &tauri::AppHandle,
+    project: &str,
+    id: &str,
+    expected: Option<&TaskTree>,
+) -> Result<TaskTree, String> {
+    let dir = directory(app)?;
+    if let Some(expected) = expected {
+        let tree = read(&record(&dir, id)?)?;
+        if tree.project != project
+            || tree.path != expected.path
+            || tree.session_id != id
+            || tree.branch != expected.branch
+        {
+            return Err("后台任务工作树关联已更改".into());
+        }
+        verify(&tree).await?;
+        Ok(tree)
+    } else {
+        create(&dir, project, id).await
+    }
+}
+
 pub async fn bound_path(
     app: &tauri::AppHandle,
     id: &str,
